@@ -973,6 +973,23 @@ class PaneTyperTest(unittest.TestCase):
         ).stdout
         self.assertIn("rook-opened-42", screen)
 
+    def test_a_window_opens_at_a_socket_whose_directory_the_restart_cleared(self) -> None:
+        socket_path = os.path.join(self._tmp, "gone", "default")
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("TMUX")}
+        environment.update(HOME=self._tmp, XDG_CONFIG_HOME=self._tmp)
+        self.addCleanup(subprocess.run, ["tmux", "-S", socket_path, "kill-server"], capture_output=True)
+        with mock.patch.dict(os.environ, environment, clear=True):
+            pane = rook_link.PaneTyper().open_window(socket_path, self._tmp, "echo rook-opened-$((40+2))")
+        time.sleep(0.8)
+        screen = subprocess.run(
+            ["tmux", "-S", socket_path, "capture-pane", "-p", "-t", pane],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("rook-opened-42", screen)
+        self.assertEqual(os.stat(os.path.dirname(socket_path)).st_mode & 0o777, 0o700)
+
     def test_a_gone_pane_fails(self) -> None:
         agent_pane = rook_client.AgentPane(session_id=SESSION, harness="claude", tmux_socket=self.socket, pane="%99")
         with self.assertRaises(rook_link.RookLinkError):
