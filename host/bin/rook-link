@@ -1106,7 +1106,9 @@ class FolderTrust:
 
     @classmethod
     def grant(cls, harness: str, directory: str, account: str = "") -> None:
-        """Mark a directory trusted by the code agent about to start in it.
+        """Mark a directory trusted by the code agent about to start in it, under the path given and under
+        the one it resolves to: an agent asks after the directory with its links resolved, as `/tmp/x` is
+        `/private/tmp/x` on macOS, and a trust kept under the other path leaves it waiting at its question.
 
         Args:
             harness: the code agent, as `claude`, `codex` or `agy`
@@ -1114,12 +1116,13 @@ class FolderTrust:
             account: the account's folder it starts with (`~/.claude-<name>`, `~/.codex-<name>`); empty for
                 its own
         """
-        if harness == "claude":
-            cls._grant_claude(directory, account)
-        elif harness == "codex":
-            cls._grant_codex(directory, account)
-        elif harness == rook_client.CodeAgentAccounts.ACCOUNTS_AGY:
-            cls._grant_agy(directory)
+        for path in dict.fromkeys([directory, os.path.realpath(directory)]):
+            if harness == "claude":
+                cls._grant_claude(path, account)
+            elif harness == "codex":
+                cls._grant_codex(path, account)
+            elif harness == rook_client.CodeAgentAccounts.ACCOUNTS_AGY:
+                cls._grant_agy(path)
 
     @classmethod
     def _grant_agy(cls, directory: str) -> None:

@@ -484,7 +484,7 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertFalse((self.home / ".codex-team" / "hooks.json").exists())
 
     def test_an_agy_session_starts_with_its_model_and_first_prompt_in_a_folder_it_trusts(self) -> None:
-        directory = tempfile.mkdtemp()
+        directory = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, directory, True)
         settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
         settings.parent.mkdir(parents=True)
@@ -514,7 +514,7 @@ class DeliveryDeskTest(AgentInPaneTest):
         ])
 
     def test_a_new_session_starts_in_a_directory_its_agent_already_trusts(self) -> None:
-        directory = tempfile.mkdtemp()
+        directory = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, directory, True)
         claude_state = self.home / "claude" / ".claude.json"
         claude_state.parent.mkdir(parents=True)
@@ -534,6 +534,26 @@ class DeliveryDeskTest(AgentInPaneTest):
             codex_config.read_text(),
             f'model = "gpt-5"\n\n[projects."{directory}"]\ntrust_level = "trusted"\n',
         )
+
+    def test_a_folder_reached_through_a_link_is_trusted_under_the_path_its_agent_resolves(self) -> None:
+        parent = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, parent, True)
+        resolved = os.path.join(parent, "real", "demo")
+        os.makedirs(resolved)
+        os.symlink(os.path.join(parent, "real"), os.path.join(parent, "tmp"))
+        directory = os.path.join(parent, "tmp", "demo")
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options={"cwd": directory, "harness": "claude"}))
+        self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "codex"}))
+        self.desk.accept(self.delivery("d-333", "", kind="spawn", options={"cwd": directory, "harness": "agy"}))
+        self.desk.process(accepts_prompts=True)
+        map_projects = json.loads((self.home / "claude" / ".claude.json").read_text())["projects"]
+        self.assertIs(map_projects[directory]["hasTrustDialogAccepted"], True)
+        self.assertIs(map_projects[resolved]["hasTrustDialogAccepted"], True)
+        codex_config = (self.home / "codex" / "config.toml").read_text()
+        self.assertIn(f'[projects."{directory}"]', codex_config)
+        self.assertIn(f'[projects."{resolved}"]', codex_config)
+        settings = json.loads((self.home / ".gemini" / "antigravity-cli" / "settings.json").read_text())
+        self.assertEqual(settings["trustedWorkspaces"], [directory, resolved])
 
     def test_a_launch_names_itself_and_installs_its_cookbook_first(self) -> None:
         directory = tempfile.mkdtemp()
