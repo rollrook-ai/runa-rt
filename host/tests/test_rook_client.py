@@ -842,6 +842,25 @@ class AgentCommandsTest(QueueAndSendTest):
             self.assertEqual(rook_client.main(["propose", "spawn", "studio", "--cwd", "/src", "--debug"]), 1)
         self.assertIn("--cookbook", stderr.getvalue())
 
+    def test_an_agent_is_proposed_to_go_on_as_another_signed_in_account_of_its_rook(self) -> None:
+        self.report([{"actor": {"kind": "rook", "id": "studio"}, "verb": "connected", "detail": {"accounts": [
+            {"harness": "claude", "account": "", "email": "me@example.com", "installed": True, "logged_in": True},
+            {"harness": "claude", "account": "~/.claude-work", "email": "work@example.com", "installed": True, "logged_in": True},
+            {"harness": "claude", "account": "~/.claude-old", "email": "", "installed": True, "logged_in": False},
+        ]}}])
+        self.start_agent("busy", "rate_limited", "2026-11-16T10:00:00.000+00:00", {"title": "Payments", "harness": "claude", "account": ""})
+        proposal = json.loads(self.run_client(["propose", "switch-account", "busy", "--account", "~/.claude-work"]).splitlines()[0])["proposal"]
+        self.assertEqual(
+            (proposal["action"], proposal["agent"], proposal["account"], proposal["harness"], proposal["rook"]),
+            ("switch_account", "busy", "~/.claude-work", "claude", "studio"),
+        )
+        self.assertEqual(self.server.default_space().deliveries.list_recent(agent_id="busy", limit=10), [])
+        for account, reason in (("~/.claude", "runs as ~/.claude already"), ("~/.claude-old", "no signed-in claude account")):
+            stderr = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr):
+                self.assertEqual(rook_client.main(["propose", "switch-account", "busy", "--account", account]), 1)
+            self.assertIn(reason, stderr.getvalue())
+
     def test_a_cookbook_is_proposed_for_a_running_agent_and_sent_directly_by_a_person(self) -> None:
         self.start_agent("busy", "working", "2026-11-16T10:00:00.000+00:00", {"title": "Payments"})
         output = self.run_client(["propose", "cookbook", "busy", "review", "review", "the", "diff"])

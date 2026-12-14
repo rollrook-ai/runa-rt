@@ -51,6 +51,7 @@ class RecordingTyper:
 
     def close(self, agent_pane: object) -> None:
         self.list_closed.append(agent_pane)
+        self.is_pane_running = False
 
     def open_window(
         self,
@@ -818,6 +819,86 @@ class SessionResumeTest(AgentInPaneTest):
         rook_client.AgentPane(session_id="agy-one", harness="agy", tmux_socket=TMUX_SOCKET, pane="%3", cwd=directory).save()
         command = rook_link.SessionResume.command(rook_client.AgentPane.of("agy-one"), "carry on")
         self.assertEqual(shlex.split(command), ["agy", "--conversation", "agy-one", "-i", "carry on"])
+
+
+class SessionAccountSwitchTest(AgentInPaneTest):
+    """A session going on as another signed-in account of its code agent on its machine."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.directory = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.directory, True)
+        for name in ("work", "team"):
+            folder = self.home / f".claude-{name}"
+            folder.mkdir()
+            (folder / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": f"{name}@example.com"}}))
+        self.project = self.home / ".claude-work" / "projects" / "-src-api"
+        (self.project / SESSION / "subagents").mkdir(parents=True)
+        (self.project / f"{SESSION}.jsonl").write_text('{"said": "hello"}\n')
+        (self.project / SESSION / "subagents" / "agent-1.jsonl").write_text("{}\n")
+        environment = {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%1", "CLAUDE_CONFIG_DIR": str(self.home / ".claude-work")}
+        with mock.patch.dict(os.environ, environment):
+            rook_client.AgentPane.record(SESSION, "claude", cwd=self.directory)
+        self.typer.is_pane_running = True
+
+    def switch(self, state: str, account: str = "~/.claude-team") -> None:
+        rook_client.AgentStateMemo.is_new(SESSION, state)
+        self.desk.accept(self.delivery("d-1", "", kind="switch_account", options={"account": account}))
+        self.desk.process(accepts_prompts=True)
+
+    def test_a_stopped_session_goes_on_as_the_other_account_with_what_was_said(self) -> None:
+        self.switch("idle")
+        moved = self.home / ".claude-team" / "projects" / "-src-api"
+        self.assertEqual((moved / f"{SESSION}.jsonl").read_text(), '{"said": "hello"}\n')
+        self.assertTrue((moved / SESSION / "subagents" / "agent-1.jsonl").is_file())
+        self.assertEqual(len(self.typer.list_closed), 1)
+        [(cwd, command)] = self.typer.list_opened
+        self.assertEqual(cwd, self.directory)
+        self.assertTrue(command.startswith(f"CLAUDE_CONFIG_DIR={self.home / '.claude-team'} claude --resume {SESSION}"))
+        self.assertNotIn("usage limit", command)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        agent_pane = rook_client.AgentPane.of(SESSION)
+        assert agent_pane is not None
+        self.assertEqual(agent_pane.map_account_env, {"CLAUDE_CONFIG_DIR": str(self.home / ".claude-team")})
+
+    def test_a_session_at_work_is_held_until_it_stops(self) -> None:
+        self.switch("working")
+        self.assertEqual(self.typer.list_opened, [])
+        self.assertEqual(self.typer.list_closed, [])
+        self.assertFalse((self.home / ".claude-team" / "projects").exists())
+        rook_client.AgentStateMemo.is_new(SESSION, "done")
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(len(self.typer.list_opened), 1)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+
+    def test_a_session_stopped_at_its_usage_limit_is_told_to_carry_on(self) -> None:
+        self.switch("rate_limited")
+        [(_, command)] = self.typer.list_opened
+        self.assertIn("usage limit", command)
+        self.assertIn("Carry on with what you were doing", command)
+
+    def test_an_account_not_signed_in_on_the_machine_changes_nothing(self) -> None:
+        self.switch("idle", account="~/.claude-nobody")
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
+        self.assertIn("no signed-in claude account ~/.claude-nobody", str(self.outcome("d-1")["reason"]))
+        self.assertEqual(self.typer.list_opened, [])
+        self.assertEqual(self.typer.list_closed, [])
+
+    def test_a_codex_rollout_moves_to_the_same_place_under_the_other_account(self) -> None:
+        rollout = self.home / ".codex-work" / "sessions" / "2026" / "12" / "14" / f"rollout-2026-12-14T09-00-00-{SESSION}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        rollout.write_text("{}\n")
+        rook_link.SessionMove.copy(
+            "codex",
+            SESSION,
+            {"CODEX_HOME": str(self.home / ".codex-work")},
+            {"CODEX_HOME": str(self.home / ".codex-team")},
+        )
+        self.assertTrue((self.home / ".codex-team" / rollout.relative_to(self.home / ".codex-work")).is_file())
+
+    def test_an_agy_session_does_not_change_account(self) -> None:
+        with self.assertRaises(rook_link.RookLinkError):
+            rook_link.SessionMove.copy("agy", SESSION, {}, {})
 
 
 class ClaudePromptsTest(AgentInPaneTest):

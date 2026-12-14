@@ -670,12 +670,69 @@ class SessionResume:
     @staticmethod
     def _account_of(agent_pane: "rook_client.AgentPane") -> str:
         """The account folder a session started with, as a spawn names it, or empty for the harness's own."""
-        name = rook_client.CodeAgentAccounts.ACCOUNTS_FOLDER_ENV.get(agent_pane.harness, "")
-        folder = agent_pane.map_account_env.get(name, "")
-        if not folder:
-            return ""
-        home = str(Path.home())
-        return "~" + folder[len(home):] if folder.startswith(home + os.sep) else folder
+        return rook_client.CodeAgentAccounts.folder_of(agent_pane.harness, agent_pane.map_account_env)
+
+
+class SessionMove:
+    """Copies a session from where one account of its code agent keeps it to where another keeps sessions,
+    so the other resumes it with what was said: Claude Code's under one of the account's project folders,
+    found by the session's id, with the folder of its subagents beside it; Codex's rollout at the same
+    place under the other account's sessions. Antigravity has one account a machine."""
+
+    MOVE_HARNESSES = frozenset({rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE, rook_client.CodeAgentAccounts.ACCOUNTS_CODEX})
+    MOVE_CLAUDE_HOME = ".claude"
+    MOVE_CLAUDE_PROJECTS = "projects"
+    MOVE_CODEX_HOME = ".codex"
+    MOVE_CODEX_SESSIONS = "sessions"
+
+    @classmethod
+    def copy(cls, harness: str, session_id: str, map_from_env: dict[str, str], map_to_env: dict[str, str]) -> None:
+        """Copy a session from one account's folder to another's, keeping where in it the session lies.
+
+        Args:
+            harness: `claude` or `codex`
+            session_id: the session
+            map_from_env: the variables the session ran with, naming its account's folder
+            map_to_env: the variables naming the account it goes on as
+
+        Raises:
+            RookLinkError: if the harness's sessions do not move or the session is not where its account
+                keeps it
+        """
+        if harness not in cls.MOVE_HARNESSES:
+            raise RookLinkError(f"{harness} has one account on a machine; its sessions do not change account")
+        source_home = cls._home(harness, map_from_env)
+        target_home = cls._home(harness, map_to_env)
+        if source_home.resolve() == target_home.resolve():
+            return
+        if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE:
+            root = source_home / cls.MOVE_CLAUDE_PROJECTS
+            list_found = sorted(root.glob(f"*/{session_id}.jsonl"))
+        else:
+            root = source_home / cls.MOVE_CODEX_SESSIONS
+            list_found = sorted(root.rglob(f"rollout-*{session_id}.jsonl"))
+        if not list_found:
+            raise RookLinkError(f"the session is not where its account keeps sessions, under {root}")
+        source = list_found[0]
+        target = target_home / source.relative_to(source_home)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staging = target.with_name(f".{target.name}.rook-{os.getpid()}")
+            shutil.copy2(source, staging)
+            os.replace(staging, target)
+            subagents = source.with_suffix("")
+            if subagents.is_dir():
+                shutil.copytree(subagents, target.with_suffix(""), dirs_exist_ok=True)
+        except OSError as err:
+            raise RookLinkError(f"cannot copy the session to {target_home}: {err.strerror or err}") from err
+
+    @classmethod
+    def _home(cls, harness: str, map_env: dict[str, str]) -> Path:
+        folder = map_env.get(rook_client.CodeAgentAccounts.ACCOUNTS_FOLDER_ENV[harness], "")
+        if folder:
+            return Path(folder)
+        name = cls.MOVE_CLAUDE_HOME if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE else cls.MOVE_CODEX_HOME
+        return Path.home() / name
 
 
 class SessionWatch:
@@ -1203,6 +1260,13 @@ class DeliveryDesk:
     """
 
     DESK_READY_STATES = frozenset({"idle", "done", "error", "rate_limited"})
+    """The delivery that has a session go on as another account of its code agent, and what the session is
+    told as it starts again when the account before had reached its usage limit."""
+    DESK_SWITCH_ACCOUNT_KIND = "switch_account"
+    DESK_SWITCH_LIMIT_PROMPT = (
+        "You now run as another account of your code agent, as the one before reached its usage limit. "
+        "Carry on with what you were doing."
+    )
     DESK_APPROVAL_STATE = "needs_approval"
     """The keys that answer each harness's approval prompt: Claude Code's first choice is always to allow
     this once, codex's `y` is "Yes, proceed", and Escape declines on both; Antigravity's `y` allows and `n`
@@ -1398,6 +1462,9 @@ class DeliveryDesk:
             return
         if kind == "resume":
             self._resume(map_record, session_id)
+            return
+        if kind == self.DESK_SWITCH_ACCOUNT_KIND:
+            self._switch_account(map_record, session_id)
             return
         if kind == "caw":
             self._debug(map_record, session_id)
@@ -1730,6 +1797,56 @@ class DeliveryDesk:
         result = caw.CawDebugger.run_command(run, command, list_args)
         run.save()
         return result
+
+    def _switch_account(self, map_record: dict[str, object], session_id: str) -> None:
+        """Go on with a session as another signed-in account of its code agent on this machine: one still at
+        work is held until it stops; then its session is copied to where that account keeps sessions, its
+        pane closed, and it starts again there as that account, told to carry on when the one before had
+        reached its usage limit."""
+        agent_pane = rook_client.AgentPane.of(session_id)
+        if agent_pane is None:
+            self._finish(map_record, "failed", "this rook has no record of where the session ran")
+            return
+        map_delivery = map_record["delivery"]
+        account = rook_client.CodeAgentAccounts.own_or_folder(
+            agent_pane.harness,
+            str((map_delivery.get("options") or {}).get("account") or ""),
+        )
+        if SessionResume._account_of(agent_pane) == account:
+            self._finish(map_record, "delivered", "the session runs as that account already")
+            return
+        if not any(
+            map_account["harness"] == agent_pane.harness and map_account["account"] == account and map_account["logged_in"]
+            for map_account in rook_client.CodeAgentAccounts.discover(Path.home())
+        ):
+            self._finish(map_record, "failed", f"this machine has no signed-in {agent_pane.harness} account {account or 'of its own'}")
+            return
+        is_running = agent_pane.is_current() and self._typer.runs_agent(agent_pane)
+        state = rook_client.AgentStateMemo.current(session_id) or ""
+        if is_running and state not in self.DESK_READY_STATES:
+            reason = f"held until the agent stops ({state or 'working'})"
+            if map_record.get("reason") != reason:
+                map_record["reason"] = reason
+                map_record["is_reported"] = False
+                self._save(map_record)
+            return
+        try:
+            map_to_env = rook_client.CodeAgentAccounts.folder_env(agent_pane.harness, account)
+            SessionMove.copy(agent_pane.harness, session_id, agent_pane.map_account_env, map_to_env)
+            if is_running:
+                self._typer.close(agent_pane)
+        except (RookLinkError, rook_client.RookClientError) as err:
+            self._finish(map_record, "failed", err.message if isinstance(err, RookLinkError) else str(err))
+            return
+        agent_pane.map_account_env = map_to_env
+        agent_pane.save()
+        prompt = str(map_delivery.get("text") or "") or (self.DESK_SWITCH_LIMIT_PROMPT if state == "rate_limited" else "")
+        try:
+            pane = SessionResume.resume(self._typer, agent_pane, prompt)
+        except RookLinkError as err:
+            self._finish(map_record, "failed", err.message)
+            return
+        self._finish(map_record, "delivered", f"went on as {account or 'its own account'} in {agent_pane.cwd}, pane {pane}")
 
     def _resume(self, map_record: dict[str, object], session_id: str) -> None:
         """Start a session that ended again, as the same session, where it ran."""

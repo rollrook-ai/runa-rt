@@ -26,7 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -666,6 +666,24 @@ class CodeAgentAccounts:
                 map_account["default"] = map_account["account"] == default
                 map_account["primary"] = map_account["default"] and harness == primary
         return list_accounts
+
+    @classmethod
+    def folder_of(cls, harness: str, map_env: Mapping[str, str]) -> str:
+        """The account a session runs as, as discovery names it, from the variables it started with.
+
+        Args:
+            harness: `claude`, `codex` or `agy`
+            map_env: the variables, as a session's environment or its record holds them
+
+        Returns:
+            the account's folder as `~/...`, empty for the harness's own
+        """
+        folder = map_env.get(cls.ACCOUNTS_FOLDER_ENV.get(harness, ""), "")
+        if not folder:
+            return ""
+        home = str(Path.home())
+        named = "~" + folder[len(home):] if folder.startswith(home + os.sep) else folder
+        return cls.own_or_folder(harness, named)
 
     @classmethod
     def own_or_folder(cls, harness: str, account: str) -> str:
@@ -2128,6 +2146,7 @@ class HookEventMapper:
             **map_launch,
             "name": f"{rook_name}/{tab}" if tab else rook_name,
             "harness": self._harness,
+            "account": CodeAgentAccounts.folder_of(self._harness, os.environ),
             "rook_name": rook_name,
             "tab": tab,
             "cwd": cwd,
@@ -3507,6 +3526,12 @@ class ProposeCommands:
         cookbook_parser.add_argument("text", nargs="*", help="what to tell the agent once it is loaded")
         interrupt_parser = commands.add_parser("interrupt", help="propose stopping what an agent is doing")
         interrupt_parser.add_argument("agent")
+        switch_parser = commands.add_parser(
+            "switch-account",
+            help="propose an agent going on as another signed-in account of its code agent on its rook, once it stops",
+        )
+        switch_parser.add_argument("agent")
+        switch_parser.add_argument("--account", required=True, help="the account's folder as the rook lists it, as ~/.claude-work; ~/.claude or ~/.codex for the code agent's own")
         retire_parser = commands.add_parser(
             "retire",
             help="propose retiring an agent: ended if it still works, taken off the user's board and sidebar",
@@ -3599,6 +3624,7 @@ class ProposeCommands:
             "workdir": "add_workdir",
             "install-rook": "install_rook",
             "edit-cookbook": "edit_cookbook",
+            "switch-account": "switch_account",
         }.get(
             args.action,
             args.action,
@@ -3715,11 +3741,37 @@ class ProposeCommands:
                 proposal["choice"] = args.choice
             if args.action == "cookbook":
                 proposal["cookbook"] = args.cookbook
+            if args.action == "switch-account":
+                proposal.update(cls._account_switch(connection, args, map_attributes))
         line = json.dumps({"proposal": proposal}, ensure_ascii=False)
         cls._keep(line)
         sys.stdout.write(line)
         sys.stdout.write("\nProposed. The user decides in RollRook; nothing was done. Do not do it another way.\n")
         return 0
+
+    @classmethod
+    def _account_switch(cls, connection: Connection, args: argparse.Namespace, map_attributes: dict[str, object]) -> dict[str, object]:
+        """The fields of a proposed change of an agent's account, checked against the accounts its rook
+        reports signed in.
+
+        Raises:
+            RookClientError: if the agent's code agent has one account a machine, or its rook reports no such
+                account signed in, or the agent runs as it already
+        """
+        harness = str(map_attributes.get("harness") or "")
+        if harness not in (CodeAgentAccounts.ACCOUNTS_CLAUDE, CodeAgentAccounts.ACCOUNTS_CODEX):
+            raise RookClientError(f"agent {args.agent} runs {harness or 'no known code agent'}, which has one account a machine")
+        account = CodeAgentAccounts.own_or_folder(harness, args.account)
+        if account == str(map_attributes.get("account") or ""):
+            raise RookClientError(f"agent {args.agent} runs as {args.account} already")
+        rook_name = str(map_attributes.get("rook_name") or "")
+        rook = connection.request("GET", f"/v1/resources/rook/{urllib.parse.quote(rook_name, safe='')}")
+        if not any(
+            map_account.get("harness") == harness and map_account.get("account") == account and map_account.get("logged_in")
+            for map_account in (rook.get("attributes") or {}).get("accounts") or []
+        ):
+            raise RookClientError(f"rook {rook_name} reports no signed-in {harness} account {args.account}")
+        return {"account": account, "harness": harness, "rook": rook_name}
 
     @classmethod
     def _cookbook_edit(cls, connection: Connection, args: argparse.Namespace) -> dict[str, object]:
