@@ -26,6 +26,9 @@ ROOK_INSTALLED_DIR="$ROOK_STATE_DIR/installed"
 ROOK_PANE_STATE_DIR="$ROOK_STATE_DIR/pane-options"
 ROOK_PICK_ROWS=18
 ROOK_LOG="$ROOK_STATE_DIR/cookbook.log"
+ROOK_LOCK_DIR="$ROOK_STATE_DIR/locks"
+ROOK_LOCK_WAIT_SECONDS=300
+ROOK_LOCK_HELD=""
 ROOK_PANE_OPT='@rook-cookbook-pane'
 ROOK_INJECTED_OPT='@rook-cookbook-injected'
 ROOK_ARGS_OPT='@rook-cookbook-args'
@@ -90,6 +93,36 @@ die() {
   printf 'rook-cookbook: %s\n' "$*" >&2
   write_result failed "$*"
   exit 1
+}
+
+# lock_cookbook <id> — wait until no other install of the cookbook runs, then hold it until this one
+# exits: two launches of one cookbook at once both replace this rook's copy of it and copy skills out of
+# it, and each pulls the copy from under the other. A lock whose holder is gone is taken over.
+lock_cookbook() {
+  _lk_dir="$ROOK_LOCK_DIR/cookbook-$1"
+  mkdir -p "$ROOK_LOCK_DIR" 2>/dev/null || return 1
+  _lk_waited=0
+  while ! mkdir "$_lk_dir" 2>/dev/null; do
+    _lk_pid="$(cat "$_lk_dir/pid" 2>/dev/null || true)"
+    if [ -n "$_lk_pid" ] && ! kill -0 "$_lk_pid" 2>/dev/null; then
+      rm -rf "$_lk_dir"
+      continue
+    fi
+    if [ -z "$_lk_pid" ] && [ -n "$(find "$_lk_dir" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+      rm -rf "$_lk_dir"
+      continue
+    fi
+    [ "$_lk_waited" -lt "$ROOK_LOCK_WAIT_SECONDS" ] || return 1
+    sleep 1
+    _lk_waited=$((_lk_waited + 1))
+  done
+  printf '%s\n' "$$" > "$_lk_dir/pid"
+  ROOK_LOCK_HELD="$_lk_dir"
+}
+
+unlock_cookbook() {
+  [ -z "$ROOK_LOCK_HELD" ] || rm -rf "$ROOK_LOCK_HELD"
+  ROOK_LOCK_HELD=""
 }
 
 write_result() {
@@ -337,7 +370,9 @@ cmd_install() {
   _in_json="$ROOK_RESOLVED_DIR/$_in_id.json"
 
   _in_work="$(mktemp -d "${TMPDIR:-/tmp}/rook-cookbook.XXXXXX")" || die "no temp dir"
-  trap 'rm -rf "$_in_work"' EXIT HUP INT TERM
+  trap 'rm -rf "$_in_work"; unlock_cookbook' EXIT
+  trap 'exit 1' HUP INT TERM
+  lock_cookbook "$_in_id" || die "could not install cookbook $_in_id: another install of it did not finish"
 
   # What was sent replaces this rook's copy; with nothing sent, the copy is what installs.
   if [ -n "$_in_delivery" ]; then

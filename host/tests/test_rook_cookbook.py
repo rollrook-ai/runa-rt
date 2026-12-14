@@ -300,6 +300,28 @@ class BundleInstallTest(RookHomeTest):
         self.assertEqual(kept.stat().st_mode & 0o777, 0o600)
         self.assertEqual((self.state / "cookbooks" / "review" / "cookbook" / "main.runa").read_text(), self.FILES["cookbook/main.runa"])
 
+    def test_two_installs_of_one_cookbook_at_once_both_finish_whole(self) -> None:
+        other = self.home / "other-project"
+        other.mkdir()
+        list_processes = [
+            subprocess.Popen(
+                ["sh", str(COOKBOOK_TOOL), "install", "review", "--bundle", str(self.bundle), "--agent", "claude", "--project", str(project), "--quiet"],
+                env=self.map_environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for project in (self.project, other)
+        ]
+        for process in list_processes:
+            _, stderr = process.communicate(timeout=60)
+            self.assertEqual(process.returncode, 0, stderr)
+        for project in (self.project, other):
+            skills = project / ".claude" / "skills"
+            self.assertEqual(sorted(path.name for path in skills.iterdir()), ["lint", "lint-2", "security-review"])
+        self.assertTrue((self.state / "cookbooks" / "review" / "cookbook" / "main.runa").is_file())
+        self.assertEqual(list((self.state / "locks").iterdir()), [])
+
     def test_a_cookbook_kept_from_before_installs_with_nothing_sent(self) -> None:
         self.assertEqual(self.install(["--bundle", str(self.bundle)]).returncode, 0)
         shutil.rmtree(self.project / ".claude")
