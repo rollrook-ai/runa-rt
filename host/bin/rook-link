@@ -46,6 +46,8 @@ class PaneTyper:
     TYPER_TIMEOUT_SECONDS = 5
     TYPER_SETTLE_SECONDS = 0.3
     TYPER_SHELLS = frozenset({"bash", "zsh", "sh", "dash", "fish", "ksh", "tcsh", "csh"})
+    """Where pgrep is when the service's PATH does not name it."""
+    TYPER_PGREP = "/usr/bin/pgrep"
     TYPER_WINDOW_NAME = "rook"
     TYPER_FALLBACK_SHELL = "/bin/sh"
     """The mode of a tmux socket's directory made for a server rook starts, as tmux makes its own: the user's
@@ -145,6 +147,60 @@ class PaneTyper:
             raise RookLinkError(f"tmux started no server at {tmux_socket or 'its default socket'}")
         self._run([*list_socket, "set-option", "-w", "-t", pane.strip(), rook_client.RookConfig.CONFIG_SESSION_MARK, "1"])
         return pane.strip()
+
+    def list_panes(self, tmux_socket: str | None) -> list[dict[str, str]]:
+        """Every pane of a tmux server: its id, the directory its program works in and the program.
+
+        Args:
+            tmux_socket: the server's socket, or None for the default one
+
+        Returns:
+            the panes, each as `pane`, `path`, `command` and its shell's `pid`; none when no server answers
+        """
+        list_socket = ["-S", tmux_socket] if tmux_socket else []
+        try:
+            output = self._run([*list_socket, "list-panes", "-a", "-F", "#{pane_id}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_pid}"])
+        except RookLinkError:
+            return []
+        list_panes: list[dict[str, str]] = []
+        for line in output.splitlines():
+            list_fields = line.split("\t")
+            if len(list_fields) == 4:
+                list_panes.append({"pane": list_fields[0], "path": list_fields[1], "command": list_fields[2], "pid": list_fields[3]})
+        return list_panes
+
+    def is_busy(self, pane: dict[str, str]) -> bool:
+        """Whether anything runs in a pane besides its shell waiting at its prompt: a program in front, or
+        any process under the shell, as a code agent started from a login shell is.
+
+        Args:
+            pane: the pane as `list_panes` gives it
+
+        Returns:
+            whether it is busy; True when that cannot be told
+        """
+        if pane["command"] not in self.TYPER_SHELLS:
+            return True
+        try:
+            completed = subprocess.run(
+                [shutil.which("pgrep") or self.TYPER_PGREP, "-P", pane["pid"]],
+                capture_output=True,
+                text=True,
+                timeout=self.TYPER_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return completed.returncode != 1
+
+    def kill_pane(self, tmux_socket: str | None, pane: str) -> None:
+        """Close a pane of a tmux server.
+
+        Raises:
+            RookLinkError: if the pane is gone or tmux refuses
+        """
+        list_socket = ["-S", tmux_socket] if tmux_socket else []
+        self._run([*list_socket, "kill-pane", "-t", pane])
 
     def socket_path(self, agent_pane: "rook_client.AgentPane") -> str:
         """The socket of the tmux server a pane is in, as its sessions' hooks record it.
@@ -664,6 +720,184 @@ class StartQuestion:
     def as_payload(self) -> dict[str, object]:
         """The question as RollRook reads it."""
         return {"text": self.text, "options": list(self.list_options)}
+
+
+class DebugSessions:
+    """Takes away what a session started to debug a cookbook leaves once it is over: the folder made for it
+    under `/tmp/rook-debug`, the shell its window stays at, its transcripts in each code agent's own files,
+    rook's records of it and its agent on roost. A debug session is temporary, so nothing of it is kept.
+    One is over once nothing but a shell runs in its folder, or once the user ended it; a folder younger
+    than ten minutes is left alone, as its cookbook may still be installing."""
+
+    DEBUG_ROOT = "/tmp/rook-debug"
+    """The folders RollRook makes for a debug session: `<cookbook>-<MMDD>-<HHmmss>`."""
+    DEBUG_NAME = re.compile(r"^[A-Za-z0-9._-]+-\d{4}-\d{6}$")
+    DEBUG_SETTLE_SECONDS = 600
+    DEBUG_CLAUDE_FOLDERS = ".claude*"
+    DEBUG_CODEX_FOLDERS = ".codex*"
+    DEBUG_AGY_BRAIN = ".gemini/antigravity-cli/brain"
+
+    @classmethod
+    def root(cls) -> Path:
+        """The folder debug sessions are made in, its links resolved."""
+        return Path(os.path.realpath(cls.DEBUG_ROOT))
+
+    @classmethod
+    def is_debug_folder(cls, path: str) -> bool:
+        """Whether a folder is one made for a debug session, or lies in one."""
+        resolved = Path(os.path.realpath(path))
+        root = cls.root()
+        return resolved != root and root in resolved.parents
+
+    @classmethod
+    def sweep(cls, typer: PaneTyper, delete_agent: Callable[[str], None], is_forced: bool = False) -> list[str]:
+        """Take away every debug session that is over.
+
+        Args:
+            typer: what looks into and closes the panes
+            delete_agent: removes an agent from roost by its session
+            is_forced: whether to take a session away however young its folder is, once nothing runs in it
+
+        Returns:
+            a line for each session taken away
+        """
+        root = cls.root()
+        if not root.is_dir():
+            return []
+        list_panes = cls._panes(typer)
+        list_swept: list[str] = []
+        for folder in sorted(root.iterdir()):
+            if folder.is_symlink() or not folder.is_dir() or not cls.DEBUG_NAME.match(folder.name):
+                continue
+            if not is_forced and time.time() - folder.stat().st_mtime < cls.DEBUG_SETTLE_SECONDS:
+                continue
+            list_inside = [pane for pane in list_panes if cls._is_within(pane["path"], folder)]
+            if any(typer.is_busy(pane) for pane in list_inside):
+                continue
+            list_swept.append(cls.take_away(folder, list_inside, typer, delete_agent))
+        return list_swept
+
+    @classmethod
+    def take_away(
+        cls,
+        folder: Path,
+        list_panes: list[dict[str, str]],
+        typer: PaneTyper,
+        delete_agent: Callable[[str], None],
+    ) -> str:
+        """Take one debug session away: its leftover windows, its sessions' records, transcripts and agents,
+        and its folder.
+
+        Args:
+            folder: the session's folder
+            list_panes: the panes still in it, each with its server's `socket`
+            typer: what closes the panes
+            delete_agent: removes an agent from roost by its session
+
+        Returns:
+            what was taken away
+        """
+        for pane in list_panes:
+            try:
+                typer.kill_pane(pane.get("socket") or None, pane["pane"])
+            except RookLinkError:
+                pass
+        list_sessions = cls._sessions_in(folder)
+        for agent_pane in list_sessions:
+            cls._forget(agent_pane)
+            try:
+                delete_agent(agent_pane.session_id)
+            except rook_client.RookClientError:
+                pass
+        cls._remove_transcripts(folder, list_sessions)
+        shutil.rmtree(folder, ignore_errors=True)
+        return f"{folder.name}: {len(list_sessions)} session(s), {len(list_panes)} window(s)"
+
+    @classmethod
+    def _panes(cls, typer: PaneTyper) -> list[dict[str, str]]:
+        """Every pane of the default tmux server and of each server a session was recorded under."""
+        set_sockets: set[str | None] = {None}
+        directory = rook_client.RookPaths.agent_panes_dir()
+        if directory.is_dir():
+            for path in directory.iterdir():
+                if path.name.startswith("pane-"):
+                    continue
+                try:
+                    socket_path = json.loads(path.read_text(encoding="utf-8")).get("tmux_socket")
+                except (OSError, ValueError, AttributeError):
+                    continue
+                if isinstance(socket_path, str) and os.path.isabs(socket_path) and os.path.exists(socket_path):
+                    set_sockets.add(socket_path)
+        list_panes: list[dict[str, str]] = []
+        set_seen: set[str] = set()
+        for socket_path in set_sockets:
+            for pane in typer.list_panes(socket_path):
+                key = f"{os.path.realpath(socket_path) if socket_path else ''}{pane['pane']}"
+                if key not in set_seen:
+                    set_seen.add(key)
+                    list_panes.append({**pane, "socket": socket_path or ""})
+        return list_panes
+
+    @staticmethod
+    def _is_within(path: str, folder: Path) -> bool:
+        resolved = Path(os.path.realpath(path))
+        return resolved == folder or folder in resolved.parents
+
+    @classmethod
+    def _sessions_in(cls, folder: Path) -> list["rook_client.AgentPane"]:
+        directory = rook_client.RookPaths.agent_panes_dir()
+        if not directory.is_dir():
+            return []
+        list_sessions: list[rook_client.AgentPane] = []
+        for path in directory.iterdir():
+            if path.name.startswith("pane-"):
+                continue
+            try:
+                agent_pane = rook_client.AgentPane(**json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError, TypeError):
+                continue
+            if agent_pane.cwd and cls._is_within(agent_pane.cwd, folder):
+                list_sessions.append(agent_pane)
+        return list_sessions
+
+    @staticmethod
+    def _forget(agent_pane: "rook_client.AgentPane") -> None:
+        """Drop rook's own records of a session: its pane, its state, its settings and its memory."""
+        key = rook_client.RookPaths.key_of(agent_pane.session_id)
+        panes = rook_client.RookPaths.agent_panes_dir()
+        (panes / key).unlink(missing_ok=True)
+        for pointer in panes.glob("pane-*"):
+            try:
+                if pointer.read_text(encoding="utf-8") == agent_pane.session_id:
+                    pointer.unlink(missing_ok=True)
+            except OSError:
+                continue
+        (rook_client.RookPaths.agent_states_dir() / key).unlink(missing_ok=True)
+        settings = rook_client.RookPaths.config_dir() / rook_client.AgentMemory.MEMORY_SETTINGS_DIR
+        for path in settings.glob(f"{key}-*"):
+            path.unlink(missing_ok=True)
+        shutil.rmtree(rook_client.AgentMemory.folder(agent_pane.session_id), ignore_errors=True)
+
+    @classmethod
+    def _remove_transcripts(cls, folder: Path, list_sessions: list["rook_client.AgentPane"]) -> None:
+        """Remove what each code agent keeps of the sessions run in a folder: Claude Code's project folder
+        for it in every account, and Codex's and Antigravity's files of each session by its id."""
+        home = Path.home()
+        list_names = {re.sub(r"[^A-Za-z0-9]", "-", str(path)) for path in (folder, Path(cls.DEBUG_ROOT) / folder.name)}
+        for account in home.glob(cls.DEBUG_CLAUDE_FOLDERS):
+            for name in list_names:
+                project = account / "projects" / name
+                if account.is_dir() and project.is_dir():
+                    shutil.rmtree(project, ignore_errors=True)
+        for agent_pane in list_sessions:
+            if not agent_pane.session_id:
+                continue
+            if agent_pane.harness == rook_client.CodeAgentAccounts.ACCOUNTS_CODEX:
+                for account in home.glob(cls.DEBUG_CODEX_FOLDERS):
+                    for path in account.glob(f"sessions/*/*/*/*{agent_pane.session_id}.jsonl"):
+                        path.unlink(missing_ok=True)
+            if agent_pane.harness == "agy":
+                shutil.rmtree(home / cls.DEBUG_AGY_BRAIN / agent_pane.session_id, ignore_errors=True)
 
 
 class BootClock:
@@ -1486,6 +1720,8 @@ class DeliveryDesk:
     DESK_QUESTION_SETTLE_SECONDS = 4.0
     """The delivery that picks a choice for a question a starting session asks."""
     DESK_START_ANSWER_KIND = "start_answer"
+    """The delivery that ends a session a spawn started, whether or not it reported itself."""
+    DESK_SPAWN_END_KIND = "spawn_end"
     DESK_INSTALLED = "installed"
     """How long whether a session has rook's hooks is taken as known before its pane is looked at again."""
     DESK_HOOKS_CHECK_SECONDS = 30.0
@@ -1505,6 +1741,8 @@ class DeliveryDesk:
         self._map_hooked: dict[str, bool | None] = {}
         self._map_hooked_at: dict[str, float] = {}
         self.is_accounts_stale = False
+        """Whether a debug session just ended, to be taken away at once rather than at the next sweep."""
+        self.is_debug_sweep_due = False
 
     @property
     def typer(self) -> PaneTyper:
@@ -1634,6 +1872,9 @@ class DeliveryDesk:
         if kind == self.DESK_START_ANSWER_KIND:
             self._answer_start(map_record)
             return
+        if kind == self.DESK_SPAWN_END_KIND:
+            self._end_spawn(map_record)
+            return
         if kind == "resume":
             self._resume(map_record, session_id)
             return
@@ -1747,6 +1988,8 @@ class DeliveryDesk:
     def _end(self, map_record: dict[str, object], agent_pane: "rook_client.AgentPane") -> None:
         """End the agent's session, as the user asked, by closing its pane; rook reports it ended as it does
         any closed pane."""
+        if DebugSessions.is_debug_folder(agent_pane.cwd):
+            self.is_debug_sweep_due = True
         if self._typer.agent_presence(agent_pane) in (PaneTyper.TYPER_PRESENCE_GONE, PaneTyper.TYPER_PRESENCE_DEAD):
             self._finish(map_record, "delivered", "the session had already ended")
             return
@@ -2239,6 +2482,30 @@ class DeliveryDesk:
             self._report_question(map_record, None)
         else:
             self._save(map_record)
+
+    def _end_spawn(self, map_record: dict[str, object]) -> None:
+        """End the session a spawn started, as the user asked, by closing the pane it was started in, even
+        before the session reported itself; a debug session is taken away at once."""
+        spawn_id = str((map_record["delivery"].get("options") or {}).get("spawn") or "")
+        try:
+            map_spawn = json.loads(self._path(spawn_id).read_text(encoding="utf-8")) if spawn_id else None
+        except (OSError, ValueError):
+            map_spawn = None
+        map_start = map_spawn.get(self.DESK_START_PANE) if isinstance(map_spawn, dict) else None
+        if not isinstance(map_start, dict):
+            self._finish(map_record, "delivered", "no session of that start is on record here")
+            return
+        agent_pane = rook_client.AgentPane(**map_start)
+        if DebugSessions.is_debug_folder(agent_pane.cwd):
+            self.is_debug_sweep_due = True
+        map_spawn[self.DESK_START_DONE] = True
+        self._save(map_spawn)
+        try:
+            self._typer.close(agent_pane)
+        except RookLinkError:
+            self._finish(map_record, "delivered", "the session had already ended")
+            return
+        self._finish(map_record, "delivered", "ended the session and closed its pane")
 
     def _answer_start(self, map_record: dict[str, object]) -> None:
         """Pick the choice the user made for a question a starting session asks: only while its pane shows
@@ -2909,6 +3176,8 @@ class RookLink:
     LINK_PRUNE_EVERY_SECONDS = 3600.0
     LINK_ACCOUNTS_EVERY_SECONDS = 120.0
     LINK_SESSIONS_EVERY_SECONDS = 30.0
+    """How often the debug sessions that are over are looked for and taken away."""
+    LINK_DEBUG_SWEEP_EVERY_SECONDS = 120.0
     """How often the code agents here are looked at for one installed or signed in since rook set them up."""
     LINK_HARNESSES_EVERY_SECONDS = 60.0
 
@@ -2921,6 +3190,7 @@ class RookLink:
         self._pruned_at = 0.0
         self._accounts_checked_at = 0.0
         self._sessions_checked_at = 0.0
+        self._debug_swept_at = 0.0
         self._harnesses_checked_at = 0.0
         self._list_accounts: list[dict[str, object]] = []
         self._map_toolset: dict[str, object] = {}
@@ -3026,6 +3296,12 @@ class RookLink:
         if time.time() - self._pruned_at > self.LINK_PRUNE_EVERY_SECONDS:
             self._desk.prune()
             self._pruned_at = time.time()
+        if self._desk.is_debug_sweep_due or time.time() - self._debug_swept_at > self.LINK_DEBUG_SWEEP_EVERY_SECONDS:
+            is_forced = self._desk.is_debug_sweep_due
+            self._desk.is_debug_sweep_due = False
+            self._debug_swept_at = time.time()
+            for swept in DebugSessions.sweep(self._desk.typer, self.delete_agent, is_forced=is_forced):
+                rook_client.EventQueue.log(f"took away the debug session {swept}")
         if time.time() - self._sessions_checked_at > self.LINK_SESSIONS_EVERY_SECONDS:
             self._sessions_checked_at = time.time()
             for closed in ClaudePrompts.close_panels(self._desk.typer):
@@ -3041,6 +3317,18 @@ class RookLink:
             self._desk.is_accounts_stale = False
             ClaudePrompts.decline_for_all(Path.home())
             self.report_accounts_if_changed()
+
+    @staticmethod
+    def delete_agent(session_id: str) -> None:
+        """Remove a session's agent from roost, as a debug session taken away is.
+
+        Raises:
+            RookClientError: if roost cannot be reached or refuses
+        """
+        connection = rook_client.Connection.load()
+        if connection is None or not session_id:
+            return
+        connection.request("DELETE", f"/v1/resources/agent/{urllib.parse.quote(session_id, safe='')}", {})
 
     def check_harnesses(self) -> None:
         """Set rook up for a code agent installed or signed in since it last did, about once a minute, and tell

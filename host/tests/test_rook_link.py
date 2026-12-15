@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import re
 import os
 import shlex
 import shutil
@@ -43,6 +44,9 @@ class RecordingTyper:
         self.is_pane_running = False
         self.presence_when_stopped = "exited"
         self.screen_text = ""
+        self.list_panes_shown: list[dict[str, str]] = []
+        self.set_busy_panes: set[str] = set()
+        self.list_killed: list[str] = []
         self.hooked: bool | None = True
         self.input: str | None = ""
 
@@ -79,6 +83,15 @@ class RecordingTyper:
 
     def socket_path(self, agent_pane: object) -> str:
         return "/tmp/tmux-501/default"
+
+    def list_panes(self, tmux_socket: str | None) -> list[dict[str, str]]:
+        return list(self.list_panes_shown) if tmux_socket is None else []
+
+    def is_busy(self, pane: dict[str, str]) -> bool:
+        return pane["pane"] in self.set_busy_panes
+
+    def kill_pane(self, tmux_socket: str | None, pane: str) -> None:
+        self.list_killed.append(pane)
 
     def input_text(self, agent_pane: object) -> str | None:
         return self.input
@@ -1058,6 +1071,67 @@ class ClaudePromptsTest(AgentInPaneTest):
         self.assertEqual(rook_link.ClaudePrompts.close_panels(self.typer), [])
         self.assertEqual(self.typer.list_pressed, ["Escape"])
 
+
+class DebugSessionsTest(AgentInPaneTest):
+    """Debug sessions taken away, whole, once they are over."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        patcher = mock.patch.object(rook_link.DebugSessions, "DEBUG_ROOT", str(self.root))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.deleted: list[str] = []
+
+    def debug_session(self, name: str, session_id: str, harness: str = "claude") -> Path:
+        folder = self.root / name
+        folder.mkdir()
+        (folder / ".claude").mkdir()
+        with mock.patch.dict(os.environ, {"TMUX": f"{TMUX_SOCKET},1,0", "TMUX_PANE": "%7"}):
+            rook_client.AgentPane.record(session_id, harness, cwd=str(folder))
+        rook_client.AgentStateMemo.is_new(session_id, "done")
+        rook_client.AgentMemory.folder(session_id).mkdir(parents=True)
+        project = self.home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(folder))
+        project.mkdir(parents=True)
+        (project / f"{session_id}.jsonl").write_text("{}\n")
+        return folder
+
+    def test_a_debug_session_left_at_its_shell_is_taken_away_whole(self) -> None:
+        folder = self.debug_session("demo-1215-141929", "s-old")
+        project = self.home / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(folder))
+        self.typer.list_panes_shown = [{"pane": "%7", "path": str(folder / ".claude"), "command": "zsh", "pid": "1"}]
+        self.assertEqual(rook_link.DebugSessions.sweep(self.typer, self.deleted.append), [])
+        [swept] = rook_link.DebugSessions.sweep(self.typer, self.deleted.append, is_forced=True)
+        self.assertIn("demo-1215-141929", swept)
+        self.assertFalse(folder.exists())
+        self.assertFalse(project.exists())
+        self.assertEqual(self.typer.list_killed, ["%7"])
+        self.assertEqual(self.deleted, ["s-old"])
+        self.assertIsNone(rook_client.AgentPane.of("s-old"))
+        self.assertIsNone(rook_client.AgentStateMemo.current("s-old"))
+        self.assertFalse(rook_client.AgentMemory.folder("s-old").exists())
+
+    def test_a_debug_session_whose_agent_still_runs_and_other_folders_are_kept(self) -> None:
+        folder = self.debug_session("demo-1215-165650", "s-live")
+        other = self.root / "notes"
+        other.mkdir()
+        self.typer.list_panes_shown = [{"pane": "%7", "path": str(folder), "command": "zsh", "pid": "1"}]
+        self.typer.set_busy_panes = {"%7"}
+        self.assertEqual(rook_link.DebugSessions.sweep(self.typer, self.deleted.append, is_forced=True), [])
+        self.assertTrue(folder.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual((self.typer.list_killed, self.deleted), ([], []))
+
+    def test_ending_a_debug_session_takes_it_away_at_the_next_tick(self) -> None:
+        folder = self.debug_session("demo-1215-161736", SESSION)
+        self.typer.is_pane_running = True
+        self.desk.accept(self.delivery("d-1", "", kind="end"))
+        self.desk.process(accepts_prompts=True)
+        self.assertTrue(self.desk.is_debug_sweep_due)
+        self.assertEqual(self.outcome("d-1")["status"], "delivered")
+        self.assertTrue(rook_link.DebugSessions.is_debug_folder(str(folder)))
+        self.assertFalse(rook_link.DebugSessions.is_debug_folder(str(self.root)))
 
 class SessionWatchTest(AgentInPaneTest):
     """A session that ended without its hook saying so, told to roost once, with why."""
