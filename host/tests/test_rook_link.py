@@ -77,6 +77,9 @@ class RecordingTyper:
     def screen(self, agent_pane: object) -> str:
         return self.screen_text
 
+    def socket_path(self, agent_pane: object) -> str:
+        return "/tmp/tmux-501/default"
+
     def input_text(self, agent_pane: object) -> str | None:
         return self.input
 
@@ -953,6 +956,69 @@ class ClaudePromptsTest(AgentInPaneTest):
         self.typer.screen_text = "❯ "
         self.desk.process(accepts_prompts=True)
         self.assertEqual(self.typer.list_pressed, ["Escape"])
+
+    def test_a_question_a_new_session_asks_goes_to_rollrook_and_the_choice_made_there_is_picked(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options={"cwd": directory, "harness": "codex"}))
+        self.desk.process(accepts_prompts=True)
+        [report] = self.desk.unreported()
+        self.desk.mark_reported("d-1")
+        self.assertNotIn("progress", report)
+        self.typer.screen_text = (
+            "  Welcome to Codex\n\n  Choose how you want to use Codex.\n\n"
+            "> 1. Sign in with ChatGPT\n     Usage included with Plus\n  2. Sign in with Device Code\n\n"
+            "  Press enter to continue\n"
+        )
+        with mock.patch.object(rook_link.DeliveryDesk, "DESK_QUESTION_SETTLE_SECONDS", 0.0):
+            self.desk.process(accepts_prompts=True)
+            self.assertEqual(self.desk.unreported(), [])
+            self.desk.process(accepts_prompts=True)
+        [report] = self.desk.unreported()
+        self.desk.mark_reported("d-1")
+        self.assertEqual(report["status"], "delivered")
+        self.assertEqual(report["progress"]["question"], {
+            "text": "Welcome to Codex\n\nChoose how you want to use Codex.",
+            "options": ["Sign in with ChatGPT Usage included with Plus", "Sign in with Device Code"],
+        })
+        self.assertEqual(self.typer.list_pressed, [])
+        self.desk.accept(self.delivery("d-2", "", kind="start_answer", options={"spawn": "d-1", "choice": 1}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["Down", "Enter"])
+        map_reports = {report["id"]: report for report in self.desk.unreported()}
+        self.assertEqual(map_reports["d-2"]["status"], "delivered")
+        self.assertIsNone(map_reports["d-1"]["progress"]["question"])
+
+    def test_a_choice_for_a_question_no_longer_shown_presses_nothing(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options={"cwd": directory, "harness": "agy"}))
+        self.desk.process(accepts_prompts=True)
+        self.typer.screen_text = " Accessing workspace:\n\n > Yes, I trust this folder\n   No, exit\n   ↑/↓ Navigate · enter Confirm\n"
+        with mock.patch.object(rook_link.DeliveryDesk, "DESK_QUESTION_SETTLE_SECONDS", 0.0):
+            self.desk.process(accepts_prompts=True)
+            self.desk.process(accepts_prompts=True)
+        self.typer.screen_text = "> Working on it"
+        self.desk.accept(self.delivery("d-2", "", kind="start_answer", options={"spawn": "d-1", "choice": 0}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, [])
+        map_reports = {report["id"]: report for report in self.desk.unreported()}
+        self.assertEqual(map_reports["d-2"]["status"], "failed")
+
+    def test_a_question_reads_its_choices_off_each_code_agents_screen(self) -> None:
+        question = rook_link.StartQuestion.parse(
+            "────\n Claude in Chrome extension detected\n\n  ❯ No, keep browser tools off\n    Yes, use my browser\n\n"
+            "  enter to confirm · esc to keep browser tools off\n"
+        )
+        self.assertEqual((question.list_options, question.cursor), (["No, keep browser tools off", "Yes, use my browser"], 0))
+        self.assertEqual(question.keys_for(1), ["Down", "Enter"])
+        question = rook_link.StartQuestion.parse(
+            "  ? Allow running this command?\n  1. Yes, proceed (y)\n› 2. No (esc)\n↓\n  Press enter to confirm or esc to cancel\n"
+        )
+        self.assertEqual((question.list_options, question.cursor), (["Yes, proceed (y)", "No (esc)"], 1))
+        self.assertEqual(question.keys_for(0), ["Up", "Enter"])
+        self.assertIsNone(rook_link.StartQuestion.parse("● Working on the tests\n> \n"))
+        self.assertIsNone(rook_link.StartQuestion.parse("  ❯ only one\n  enter to confirm\n"))
 
     def test_text_waits_for_a_panel_in_the_way_to_close(self) -> None:
         self.start_session()

@@ -20,6 +20,7 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import Callable
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
@@ -144,6 +145,14 @@ class PaneTyper:
             raise RookLinkError(f"tmux started no server at {tmux_socket or 'its default socket'}")
         self._run([*list_socket, "set-option", "-w", "-t", pane.strip(), rook_client.RookConfig.CONFIG_SESSION_MARK, "1"])
         return pane.strip()
+
+    def socket_path(self, agent_pane: "rook_client.AgentPane") -> str:
+        """The socket of the tmux server a pane is in, as its sessions' hooks record it.
+
+        Raises:
+            RookLinkError: if the pane is gone or tmux refuses
+        """
+        return self._tmux(agent_pane, ["display-message", "-p", "-t", agent_pane.pane, "#{socket_path}"]).strip()
 
     def screen(self, agent_pane: "rook_client.AgentPane") -> str:
         """What a pane shows now, as text.
@@ -523,6 +532,124 @@ class ClaudePrompts:
                 return ""
             return marker
         return ""
+
+
+@dataclass
+class StartQuestion:
+    """A question a code agent asks in its pane, a list of choices with a cursor on one, read off its screen.
+    A session rook starts with a question rook does not know how to answer stays held up until someone picks
+    a choice, so the question goes to RollRook and the choice comes back as the keys that pick it."""
+
+    text: str
+    list_options: list[str]
+    cursor: int
+
+    QUESTION_FOOTER = re.compile(
+        r"\b(enter|return)\b[^\n]{0,24}\b(confirm|continue|select)\b|\besc to cancel\b|↑/↓|\bpress enter\b",
+        re.IGNORECASE,
+    )
+    QUESTION_CURSORS = "❯›>"
+    QUESTION_NUMBERED = re.compile(r"^(?P<number>\d{1,2})[.)]\s+(?P<label>\S.*)$")
+    QUESTION_RULE = re.compile(r"^\s*[─━═—=_-]{8,}\s*$")
+    QUESTION_SCROLL = re.compile(r"^\s*[↑↓]\s*$")
+    QUESTION_SCREEN_LINES = 40
+    """How many lines up from the choices the question is read, and how close to the bottom its footer is."""
+    QUESTION_TEXT_LINES = 10
+    QUESTION_FOOTER_LINES = 4
+    QUESTION_LABEL_MAX_CHARS = 200
+    QUESTION_TEXT_MAX_CHARS = 1200
+
+    @classmethod
+    def parse(cls, screen: str) -> "StartQuestion | None":
+        """The question a pane shows at its bottom: two choices or more, one under a cursor, above a footer
+        that says how to pick one.
+
+        Args:
+            screen: what the pane shows
+
+        Returns:
+            the question, or None when the pane shows none
+        """
+        list_lines = [line.rstrip() for line in screen.splitlines()[-cls.QUESTION_SCREEN_LINES:]]
+        while list_lines and not list_lines[-1].strip():
+            list_lines.pop()
+        list_footers = [
+            index
+            for index in range(max(0, len(list_lines) - cls.QUESTION_FOOTER_LINES), len(list_lines))
+            if cls.QUESTION_FOOTER.search(list_lines[index])
+        ]
+        if not list_footers:
+            return None
+        end = list_footers[0]
+        while end > 0 and (not list_lines[end - 1].strip() or cls.QUESTION_SCROLL.match(list_lines[end - 1])):
+            end -= 1
+        start = end
+        while start > 0 and list_lines[start - 1].strip() and not cls.QUESTION_RULE.match(list_lines[start - 1]):
+            start -= 1
+        list_block = list_lines[start:end]
+        list_starts = cls._option_starts(list_block)
+        if len(list_starts) < 2:
+            return None
+        list_options: list[str] = []
+        cursor = -1
+        for option_index, line_index in enumerate(list_starts):
+            next_index = list_starts[option_index + 1] if option_index + 1 < len(list_starts) else len(list_block)
+            head = list_block[line_index].strip()
+            if head[0] in cls.QUESTION_CURSORS:
+                cursor = option_index
+                head = head[1:].strip()
+            match = cls.QUESTION_NUMBERED.match(head)
+            label = match.group("label") if match else head
+            list_tail = [line.strip() for line in list_block[line_index + 1:next_index]]
+            label = " ".join([label, *list_tail])[: cls.QUESTION_LABEL_MAX_CHARS]
+            list_options.append(label)
+        if cursor < 0:
+            return None
+        list_text = [line.strip() for line in list_block[: list_starts[0]]]
+        index = start - 1
+        while index >= 0 and len(list_text) < cls.QUESTION_TEXT_LINES and not cls.QUESTION_RULE.match(list_lines[index]):
+            list_text.insert(0, list_lines[index].strip())
+            index -= 1
+        text = re.sub(r"\n{3,}", "\n\n", "\n".join(list_text).strip())[: cls.QUESTION_TEXT_MAX_CHARS]
+        return cls(text=text, list_options=list_options, cursor=cursor)
+
+    @classmethod
+    def _option_starts(cls, list_block: list[str]) -> list[int]:
+        """Where each choice starts in the block above the footer: its numbered lines when it numbers them,
+        else the cursor's line and the lines indented as far as its text."""
+        list_numbered = [
+            index
+            for index, line in enumerate(list_block)
+            if cls.QUESTION_NUMBERED.match(line.strip().lstrip(cls.QUESTION_CURSORS).strip())
+        ]
+        if len(list_numbered) >= 2:
+            return list_numbered
+        list_cursors = [index for index, line in enumerate(list_block) if line.strip()[:1] in cls.QUESTION_CURSORS]
+        if len(list_cursors) != 1:
+            return []
+        cursor_line = list_block[list_cursors[0]]
+        indent = len(cursor_line) - len(cursor_line.lstrip().lstrip(cls.QUESTION_CURSORS).lstrip())
+        return [
+            index
+            for index, line in enumerate(list_block)
+            if index == list_cursors[0] or (line.strip() and len(line) - len(line.lstrip()) == indent)
+        ]
+
+    def keys_for(self, choice: int) -> list[str]:
+        """The keys that pick a choice: the cursor moved onto it, then Enter.
+
+        Args:
+            choice: the choice's index
+
+        Returns:
+            the keys, as tmux names them
+        """
+        step = "Down" if choice > self.cursor else "Up"
+        return [step] * abs(choice - self.cursor) + ["Enter"]
+
+    def as_payload(self) -> dict[str, object]:
+        """The question as RollRook reads it."""
+        return {"text": self.text, "options": list(self.list_options)}
 
 
 class BootClock:
@@ -1333,6 +1460,18 @@ class DeliveryDesk:
     """How long a Claude Code session rook started is watched for a panel holding it up before it starts: its
     cookbook's install, then Claude Code's own start, which a panel stops before its hooks report it."""
     DESK_START_WATCH_SECONDS = DESK_INSTALL_TIMEOUT_SECONDS + 300
+    """What a spawn's record keeps of the pane it watches, and the question it asks there as RollRook has it."""
+    DESK_START_PANE = "start_pane"
+    DESK_START_WATCHED_AT = "start_watched_at"
+    DESK_START_DONE = "start_done"
+    DESK_PROGRESS = "progress"
+    DESK_QUESTION = "question"
+    DESK_QUESTION_SEEN = "question_seen"
+    DESK_QUESTION_SEEN_AT = "question_seen_at"
+    """How long a question stays on the screen before it goes to RollRook: a screen still drawing is not one."""
+    DESK_QUESTION_SETTLE_SECONDS = 4.0
+    """The delivery that picks a choice for a question a starting session asks."""
+    DESK_START_ANSWER_KIND = "start_answer"
     DESK_INSTALLED = "installed"
     """How long whether a session has rook's hooks is taken as known before its pane is looked at again."""
     DESK_HOOKS_CHECK_SECONDS = 30.0
@@ -1351,8 +1490,6 @@ class DeliveryDesk:
         self._map_asks: dict[str, AgentAsking] = {}
         self._map_hooked: dict[str, bool | None] = {}
         self._map_hooked_at: dict[str, float] = {}
-        self._map_starting: dict[str, rook_client.AgentPane] = {}
-        self._map_starting_at: dict[str, float] = {}
         self.is_accounts_stale = False
 
     @property
@@ -1389,7 +1526,7 @@ class DeliveryDesk:
 
     def process(self, accepts_prompts: bool) -> None:
         """Move every open delivery on: type it, hold it in the mailbox, or give it up."""
-        self._close_start_panels()
+        self._watch_starts()
         set_received = set(rook_client.Mailbox.drain_receipts())
         for map_record in self._records():
             if map_record["status"] != self.DESK_OPEN:
@@ -1479,6 +1616,9 @@ class DeliveryDesk:
             return
         if kind == "spawn":
             self._spawn(map_record)
+            return
+        if kind == self.DESK_START_ANSWER_KIND:
+            self._answer_start(map_record)
             return
         if kind == "resume":
             self._resume(map_record, session_id)
@@ -1961,9 +2101,13 @@ class DeliveryDesk:
         except RookLinkError as err:
             self._finish(map_record, "failed", err.message)
             return
-        if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE:
-            self._map_starting[pane] = rook_client.AgentPane(session_id=session_id, harness=harness, tmux_socket=tmux_socket or "", pane=pane, cwd=cwd)
-            self._map_starting_at[pane] = time.time()
+        start_pane = rook_client.AgentPane(session_id=session_id, harness=harness, tmux_socket=tmux_socket or "", pane=pane, cwd=cwd)
+        try:
+            start_pane.tmux_socket = self._typer.socket_path(start_pane) or start_pane.tmux_socket
+        except RookLinkError:
+            pass
+        map_record[self.DESK_START_PANE] = asdict(start_pane)
+        map_record[self.DESK_START_WATCHED_AT] = time.time()
         where = f"{cwd}, created for it" if is_created else cwd
         if install_result is None:
             self._finish(map_record, "delivered", f"started {harness} in {where}, pane {pane}")
@@ -1977,23 +2121,117 @@ class DeliveryDesk:
         map_record["is_reported"] = False
         self._save(map_record)
 
-    def _close_start_panels(self) -> None:
-        """Close a panel Claude Code shows as a session rook started starts, before its hooks report it, so
-        it starts; a pane is watched until it is gone or long enough for its cookbook and Claude Code."""
-        for pane, agent_pane in list(self._map_starting.items()):
-            if time.time() - self._map_starting_at[pane] > self.DESK_START_WATCH_SECONDS:
-                del self._map_starting[pane]
-                del self._map_starting_at[pane]
+    def _watch_starts(self) -> None:
+        """Keep each session rook started from being held up by a question as it starts, before its hooks
+        report it: a panel Claude Code is known to show is closed, and any other question that stays on the
+        screen is handed to RollRook with its choices, until the session reports, its pane is gone or it has
+        been watched long enough for its cookbook and its start."""
+        for map_record in self._records():
+            map_start = map_record.get(self.DESK_START_PANE)
+            if not isinstance(map_start, dict) or map_record.get(self.DESK_START_DONE):
+                continue
+            agent_pane = rook_client.AgentPane(**map_start)
+            watched_at = float(map_record.get(self.DESK_START_WATCHED_AT) or 0)
+            if time.time() - watched_at > self.DESK_START_WATCH_SECONDS or self._has_reported(agent_pane, watched_at):
+                self._end_watch(map_record)
                 continue
             try:
-                self._typer.screen(agent_pane)
+                screen = self._typer.screen(agent_pane)
             except RookLinkError:
-                del self._map_starting[pane]
-                del self._map_starting_at[pane]
+                self._end_watch(map_record)
                 continue
-            marker = ClaudePrompts.close_panel_in(self._typer, agent_pane)
-            if marker:
-                rook_client.EventQueue.log(f"closed {marker!r} in pane {pane} as its session started")
+            if agent_pane.harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE:
+                marker = ClaudePrompts.close_panel_in(self._typer, agent_pane)
+                if marker:
+                    rook_client.EventQueue.log(f"closed {marker!r} in pane {agent_pane.pane} as its session started")
+                    continue
+            self._note_question(map_record, StartQuestion.parse(screen))
+
+    def _has_reported(self, agent_pane: "rook_client.AgentPane", watched_at: float) -> bool:
+        """Whether the session started in a pane has reported itself since rook started it."""
+        if agent_pane.session_id and rook_client.AgentStateMemo.current(agent_pane.session_id) is not None:
+            return True
+        session_id = rook_client.AgentPane.session_in(agent_pane.tmux_socket, agent_pane.pane)
+        if not session_id:
+            return False
+        recorded = rook_client.AgentPane.of(session_id)
+        return recorded is not None and recorded.recorded_at() >= watched_at
+
+    def _note_question(self, map_record: dict[str, object], question: StartQuestion | None) -> None:
+        """Hand a question on to RollRook once it has stayed on the screen a while, and take it back when it
+        is gone."""
+        reported = self._question_of(map_record)
+        if question is None:
+            map_record.pop(self.DESK_QUESTION_SEEN, None)
+            if reported is not None:
+                self._report_question(map_record, None)
+            elif self.DESK_QUESTION_SEEN_AT in map_record:
+                map_record.pop(self.DESK_QUESTION_SEEN_AT, None)
+                self._save(map_record)
+            return
+        if reported == question.as_payload():
+            return
+        if map_record.get(self.DESK_QUESTION_SEEN) != question.as_payload():
+            map_record[self.DESK_QUESTION_SEEN] = question.as_payload()
+            map_record[self.DESK_QUESTION_SEEN_AT] = time.time()
+            self._save(map_record)
+            return
+        if time.time() - float(map_record.get(self.DESK_QUESTION_SEEN_AT) or 0) >= self.DESK_QUESTION_SETTLE_SECONDS:
+            self._report_question(map_record, question.as_payload())
+
+    def _report_question(self, map_record: dict[str, object], map_question: dict[str, object] | None) -> None:
+        map_record[self.DESK_PROGRESS] = {self.DESK_QUESTION: map_question}
+        map_record["is_reported"] = False
+        self._save(map_record)
+        pane = (map_record.get(self.DESK_START_PANE) or {}).get("pane")
+        what = f"asks {map_question['text'][:80]!r}" if map_question else "no longer asks"
+        rook_client.EventQueue.log(f"the session starting in pane {pane} {what}")
+
+    def _question_of(self, map_record: dict[str, object]) -> dict[str, object] | None:
+        map_progress = map_record.get(self.DESK_PROGRESS)
+        map_question = map_progress.get(self.DESK_QUESTION) if isinstance(map_progress, dict) else None
+        return map_question if isinstance(map_question, dict) else None
+
+    def _end_watch(self, map_record: dict[str, object]) -> None:
+        map_record[self.DESK_START_DONE] = True
+        if self._question_of(map_record) is not None:
+            self._report_question(map_record, None)
+        else:
+            self._save(map_record)
+
+    def _answer_start(self, map_record: dict[str, object]) -> None:
+        """Pick the choice the user made for a question a starting session asks: only while its pane shows
+        that very question, so a key never lands on a screen the user did not see."""
+        map_options = map_record["delivery"].get("options") or {}
+        spawn_id = str(map_options.get("spawn") or "")
+        choice = map_options.get("choice")
+        path = self._path(spawn_id)
+        try:
+            map_spawn = json.loads(path.read_text(encoding="utf-8")) if spawn_id else None
+        except (OSError, ValueError):
+            map_spawn = None
+        map_question = self._question_of(map_spawn) if map_spawn else None
+        if map_spawn is None or map_question is None or not isinstance(choice, int):
+            self._finish(map_record, "failed", "that session asks nothing now")
+            return
+        agent_pane = rook_client.AgentPane(**map_spawn[self.DESK_START_PANE])
+        try:
+            question = StartQuestion.parse(self._typer.screen(agent_pane))
+        except RookLinkError as err:
+            self._finish(map_record, "failed", f"cannot see the session's pane: {err.message}")
+            return
+        if question is None or question.as_payload() != map_question or not 0 <= choice < len(question.list_options):
+            self._finish(map_record, "failed", "the session no longer shows that question")
+            return
+        try:
+            for key in question.keys_for(choice):
+                self._typer.press(agent_pane, key)
+        except RookLinkError as err:
+            self._finish(map_record, "failed", f"could not pick the choice: {err.message}")
+            return
+        map_spawn.pop(self.DESK_QUESTION_SEEN, None)
+        self._report_question(map_spawn, None)
+        self._finish(map_record, "delivered", f"picked {question.list_options[choice]!r} in pane {agent_pane.pane}")
 
     def _await_install(self, map_record: dict[str, object]) -> None:
         """Finish a spawn once the cookbook it installs first has: delivered as its agent starts, or failed
