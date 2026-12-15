@@ -829,10 +829,9 @@ class DebugSessions:
                 if isinstance(cwd, str):
                     list_paths.append(cwd)
         for path in list_paths:
-            resolved = Path(os.path.realpath(path)) if os.path.exists(path) else Path(path)
-            for candidate in (resolved, Path(str(resolved).replace(cls.DEBUG_ROOT, str(root), 1))):
-                if root in candidate.parents:
-                    set_names.add(candidate.relative_to(root).parts[0])
+            resolved = cls._resolved(path)
+            if root in resolved.parents:
+                set_names.add(resolved.relative_to(root).parts[0])
         return [root / name for name in sorted(set_names) if cls.DEBUG_NAME.match(name)]
 
     @classmethod
@@ -862,8 +861,18 @@ class DebugSessions:
 
     @classmethod
     def _is_within(cls, path: str, folder: Path) -> bool:
-        resolved = Path(os.path.realpath(path)) if os.path.exists(path) else Path(path.replace(cls.DEBUG_ROOT, str(cls.root()), 1))
+        resolved = cls._resolved(path)
         return resolved == folder or folder in resolved.parents
+
+    @classmethod
+    def _resolved(cls, path: str) -> Path:
+        """A path with its links resolved; one that no longer exists, as a removed session's folder, under
+        the root's own resolved name when it was given under the root's link."""
+        if os.path.exists(path):
+            return Path(os.path.realpath(path))
+        if path == cls.DEBUG_ROOT or path.startswith(cls.DEBUG_ROOT + "/"):
+            return cls.root() / path[len(cls.DEBUG_ROOT):].lstrip("/")
+        return Path(path)
 
     @classmethod
     def _sessions_in(cls, folder: Path) -> list["rook_client.AgentPane"]:
