@@ -924,6 +924,36 @@ class ClaudePromptsTest(AgentInPaneTest):
         self.assertEqual(map_state["numStartups"], 9)
         self.assertEqual(rook_link.ClaudePrompts.decline_for_all(self.home), [])
 
+    def test_an_account_that_never_answered_the_chrome_question_answers_no_and_one_that_did_keeps_its_answer(self) -> None:
+        (self.home / ".claude.json").write_text(json.dumps({"autoModeEnvSetup": {"dismissed": True}, "hasCompletedClaudeInChromeOnboarding": True, "claudeInChromeDefaultEnabled": True}))
+        (self.home / ".claude-work").mkdir()
+        (self.home / ".claude-work" / ".claude.json").write_text(json.dumps({"autoModeEnvSetup": {"dismissed": True}, "cachedChromeExtensionInstalled": True}))
+        changed = rook_link.ClaudePrompts.decline_for_all(self.home)
+        self.assertEqual(changed, [self.home / ".claude-work" / ".claude.json"])
+        map_work = json.loads((self.home / ".claude-work" / ".claude.json").read_text())
+        self.assertEqual((map_work["hasCompletedClaudeInChromeOnboarding"], map_work["claudeInChromeDefaultEnabled"]), (True, False))
+        self.assertTrue(map_work["cachedChromeExtensionInstalled"])
+        self.assertTrue(json.loads((self.home / ".claude.json").read_text())["claudeInChromeDefaultEnabled"])
+
+    def test_the_chrome_question_that_shows_anyway_is_closed(self) -> None:
+        self.start_session()
+        self.typer.screen_text = "  Claude in Chrome extension detected\n  ❯ No, keep browser tools off\n    Yes, use my browser"
+        self.assertEqual(len(rook_link.ClaudePrompts.close_panels(self.typer)), 1)
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+
+    def test_a_panel_that_holds_a_new_session_up_before_it_reports_is_closed(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options={"cwd": directory, "harness": "claude"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, [])
+        self.typer.screen_text = "  Try the new fullscreen renderer?\n  ❯ 1. Yes, try it\n    2. Not now"
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+        self.typer.screen_text = "❯ "
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_pressed, ["Escape"])
+
     def test_text_waits_for_a_panel_in_the_way_to_close(self) -> None:
         self.start_session()
         self.typer.screen_text = "Teach auto mode about your environment?"

@@ -405,10 +405,16 @@ class ClaudePrompts:
     """What each account's state file holds once each panel was turned down for good: the environment
     setup auto mode offers after it has blocked enough actions, answered "Don't show again"."""
     PROMPTS_DECLINED: dict[str, dict[str, object]] = {"autoModeEnvSetup": {"dismissed": True}}
+    """The question Claude Code asks once an account finds the Claude in Chrome extension, whether its
+    sessions use the browser: answered no, as pressing Escape does, unless the account answered it already."""
+    PROMPTS_CHROME_ANSWERED = "hasCompletedClaudeInChromeOnboarding"
+    PROMPTS_CHROME_DECLINED: dict[str, object] = {PROMPTS_CHROME_ANSWERED: True, "claudeInChromeDefaultEnabled": False}
     """Text only each blocking panel shows, and the key that closes it without taking it up."""
     PROMPTS_PANELS = (
         ("Teach auto mode about your environment", "Escape"),
         ("Auto mode works better when it knows your environment", "Escape"),
+        ("Claude in Chrome extension detected", "Escape"),
+        ("Try the new fullscreen renderer?", "Escape"),
     )
     PROMPTS_SCREEN_LINES = 40
 
@@ -453,6 +459,9 @@ class ClaudePrompts:
             if all(map_current.get(field) == value for field, value in map_declined.items()):
                 continue
             map_state[key] = {**map_current, **map_declined}
+            is_changed = True
+        if map_state.get(cls.PROMPTS_CHROME_ANSWERED) is not True:
+            map_state.update(cls.PROMPTS_CHROME_DECLINED)
             is_changed = True
         if is_changed:
             FolderTrust.replace(state, json.dumps(map_state, indent=2, ensure_ascii=False))
@@ -1321,6 +1330,9 @@ class DeliveryDesk:
     """How long a cookbook may take to install, into a running agent's project or before a new session's agent
     starts, before it is given up; rook-cookbook gives up on its own well before."""
     DESK_INSTALL_TIMEOUT_SECONDS = 900
+    """How long a Claude Code session rook started is watched for a panel holding it up before it starts: its
+    cookbook's install, then Claude Code's own start, which a panel stops before its hooks report it."""
+    DESK_START_WATCH_SECONDS = DESK_INSTALL_TIMEOUT_SECONDS + 300
     DESK_INSTALLED = "installed"
     """How long whether a session has rook's hooks is taken as known before its pane is looked at again."""
     DESK_HOOKS_CHECK_SECONDS = 30.0
@@ -1339,6 +1351,8 @@ class DeliveryDesk:
         self._map_asks: dict[str, AgentAsking] = {}
         self._map_hooked: dict[str, bool | None] = {}
         self._map_hooked_at: dict[str, float] = {}
+        self._map_starting: dict[str, rook_client.AgentPane] = {}
+        self._map_starting_at: dict[str, float] = {}
         self.is_accounts_stale = False
 
     @property
@@ -1375,6 +1389,7 @@ class DeliveryDesk:
 
     def process(self, accepts_prompts: bool) -> None:
         """Move every open delivery on: type it, hold it in the mailbox, or give it up."""
+        self._close_start_panels()
         set_received = set(rook_client.Mailbox.drain_receipts())
         for map_record in self._records():
             if map_record["status"] != self.DESK_OPEN:
@@ -1940,11 +1955,15 @@ class DeliveryDesk:
         if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE:
             claude_home = Path(map_folder.get("CLAUDE_CONFIG_DIR") or os.environ.get("CLAUDE_CONFIG_DIR") or Path.home())
             ClaudePrompts.decline(claude_home / ClaudePrompts.PROMPTS_STATE)
+        tmux_socket = rook_client.AgentPane.latest_tmux_socket()
         try:
-            pane = self._typer.open_window(rook_client.AgentPane.latest_tmux_socket(), cwd, command)
+            pane = self._typer.open_window(tmux_socket, cwd, command)
         except RookLinkError as err:
             self._finish(map_record, "failed", err.message)
             return
+        if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE:
+            self._map_starting[pane] = rook_client.AgentPane(session_id=session_id, harness=harness, tmux_socket=tmux_socket or "", pane=pane, cwd=cwd)
+            self._map_starting_at[pane] = time.time()
         where = f"{cwd}, created for it" if is_created else cwd
         if install_result is None:
             self._finish(map_record, "delivered", f"started {harness} in {where}, pane {pane}")
@@ -1957,6 +1976,24 @@ class DeliveryDesk:
         map_record["reason"] = f"installing cookbook {install_id} in pane {pane} before {harness} starts"
         map_record["is_reported"] = False
         self._save(map_record)
+
+    def _close_start_panels(self) -> None:
+        """Close a panel Claude Code shows as a session rook started starts, before its hooks report it, so
+        it starts; a pane is watched until it is gone or long enough for its cookbook and Claude Code."""
+        for pane, agent_pane in list(self._map_starting.items()):
+            if time.time() - self._map_starting_at[pane] > self.DESK_START_WATCH_SECONDS:
+                del self._map_starting[pane]
+                del self._map_starting_at[pane]
+                continue
+            try:
+                self._typer.screen(agent_pane)
+            except RookLinkError:
+                del self._map_starting[pane]
+                del self._map_starting_at[pane]
+                continue
+            marker = ClaudePrompts.close_panel_in(self._typer, agent_pane)
+            if marker:
+                rook_client.EventQueue.log(f"closed {marker!r} in pane {pane} as its session started")
 
     def _await_install(self, map_record: dict[str, object]) -> None:
         """Finish a spawn once the cookbook it installs first has: delivered as its agent starts, or failed
