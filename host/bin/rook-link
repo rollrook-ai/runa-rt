@@ -1717,6 +1717,9 @@ class DeliveryDesk:
     """How long a harness takes to stop its turn after Escape before it takes typing."""
     DESK_INTERRUPT_SETTLE_SECONDS = 0.5
     DESK_KEEP_FINISHED_SECONDS = 2 * 24 * 3600
+    """What a debugger command showed, kept on its record only until the server heard it: every record is
+    read each second, and a run's state is large."""
+    DESK_RESULT = "result"
     DESK_OPEN = "open"
     DESK_SIGNIN_KINDS = frozenset({"signin", "signin_code", "signin_cancel", "signout", "account_default"})
     """Named in a session a launch starts, which the session reports as it starts."""
@@ -1822,9 +1825,10 @@ class DeliveryDesk:
 
     def process(self, accepts_prompts: bool) -> None:
         """Move every open delivery on: type it, hold it in the mailbox, or give it up."""
-        self._watch_starts()
+        list_records = self._records()
+        self._watch_starts(list_records)
         set_received = set(rook_client.Mailbox.drain_receipts())
-        for map_record in self._records():
+        for map_record in list_records:
             if map_record["status"] != self.DESK_OPEN:
                 continue
             if map_record["delivery"]["id"] in set_received:
@@ -1857,18 +1861,21 @@ class DeliveryDesk:
         if path.exists():
             map_record = json.loads(path.read_text(encoding="utf-8"))
             map_record["is_reported"] = True
+            if map_record["status"] != self.DESK_OPEN:
+                map_record.pop(self.DESK_RESULT, None)
             self._save(map_record)
 
     def prune(self) -> None:
         """Forget finished deliveries the server heard about long ago."""
         cutoff = time.time() - self.DESK_KEEP_FINISHED_SECONDS
         for map_record in self._records():
-            if (
-                map_record["status"] != self.DESK_OPEN
-                and map_record["is_reported"]
-                and map_record["updated_at"] < cutoff
-            ):
+            if map_record["status"] == self.DESK_OPEN or not map_record["is_reported"]:
+                continue
+            if map_record["updated_at"] < cutoff:
                 self._path(map_record["delivery"]["id"]).unlink(missing_ok=True)
+            elif self.DESK_RESULT in map_record:
+                map_record.pop(self.DESK_RESULT)
+                self._save(map_record)
 
     @staticmethod
     def framed(map_delivery: dict[str, object]) -> str:
@@ -2449,12 +2456,12 @@ class DeliveryDesk:
         name = account or "its own account"
         return f"{harness} {name} is not signed in on this machine: sign it in, or start the agent as another account"
 
-    def _watch_starts(self) -> None:
+    def _watch_starts(self, list_records: list[dict[str, object]]) -> None:
         """Keep each session rook started from being held up by a question as it starts, before its hooks
         report it: a panel Claude Code is known to show is closed, and any other question that stays on the
         screen is handed to RollRook with its choices, until the session reports, its pane is gone or it has
         been watched long enough for its cookbook and its start."""
-        for map_record in self._records():
+        for map_record in list_records:
             map_start = map_record.get(self.DESK_START_PANE)
             if not isinstance(map_start, dict) or map_record.get(self.DESK_START_DONE):
                 continue

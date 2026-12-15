@@ -147,6 +147,18 @@ class AgentInPaneTest(RookHomeTest):
 
 
 class DeliveryDeskTest(AgentInPaneTest):
+    def test_a_debugger_commands_result_is_dropped_once_the_server_heard_it(self) -> None:
+        self.desk.accept(self.delivery("d-1", "", kind="caw", options={"command": "inspect", "args": []}))
+        path = rook_link.DeliveryDesk._path("d-1")
+        map_record = json.loads(path.read_text())
+        map_record.update({"status": "delivered", "reason": "ran inspect", "result": {"state": {"seq": 22}}, "is_reported": False})
+        path.write_text(json.dumps(map_record))
+        [report] = self.desk.unreported()
+        self.assertEqual(report["result"], {"state": {"seq": 22}})
+        self.desk.mark_reported("d-1")
+        self.assertNotIn("result", json.loads(path.read_text()))
+        self.assertEqual(self.desk.unreported(), [])
+
     def test_a_ready_agent_has_the_prompt_typed_in(self) -> None:
         self.start_session()
         self.desk.accept(self.delivery("d-1", "run the tests"))
