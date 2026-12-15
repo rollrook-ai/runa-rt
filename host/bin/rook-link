@@ -762,14 +762,12 @@ class DebugSessions:
             a line for each session taken away
         """
         root = cls.root()
-        if not root.is_dir():
-            return []
         list_panes = cls._panes(typer)
         list_swept: list[str] = []
-        for folder in sorted(root.iterdir()):
-            if folder.is_symlink() or not folder.is_dir() or not cls.DEBUG_NAME.match(folder.name):
+        for folder in cls._folders(root, list_panes):
+            if folder.exists() and (folder.is_symlink() or not folder.is_dir()):
                 continue
-            if not is_forced and time.time() - folder.stat().st_mtime < cls.DEBUG_SETTLE_SECONDS:
+            if not is_forced and folder.exists() and time.time() - folder.stat().st_mtime < cls.DEBUG_SETTLE_SECONDS:
                 continue
             list_inside = [pane for pane in list_panes if cls._is_within(pane["path"], folder)]
             if any(typer.is_busy(pane) for pane in list_inside):
@@ -814,6 +812,30 @@ class DebugSessions:
         return f"{folder.name}: {len(list_sessions)} session(s), {len(list_panes)} window(s)"
 
     @classmethod
+    def _folders(cls, root: Path, list_panes: list[dict[str, str]]) -> list[Path]:
+        """The debug sessions' folders: those under the root, and those a pane or a session record still
+        names after the folder itself was removed, whose leftovers are taken away all the same."""
+        set_names: set[str] = set(path.name for path in root.iterdir()) if root.is_dir() else set()
+        list_paths = [pane["path"] for pane in list_panes]
+        directory = rook_client.RookPaths.agent_panes_dir()
+        if directory.is_dir():
+            for path in directory.iterdir():
+                if path.name.startswith("pane-"):
+                    continue
+                try:
+                    cwd = json.loads(path.read_text(encoding="utf-8")).get("cwd")
+                except (OSError, ValueError, AttributeError):
+                    continue
+                if isinstance(cwd, str):
+                    list_paths.append(cwd)
+        for path in list_paths:
+            resolved = Path(os.path.realpath(path)) if os.path.exists(path) else Path(path)
+            for candidate in (resolved, Path(str(resolved).replace(cls.DEBUG_ROOT, str(root), 1))):
+                if root in candidate.parents:
+                    set_names.add(candidate.relative_to(root).parts[0])
+        return [root / name for name in sorted(set_names) if cls.DEBUG_NAME.match(name)]
+
+    @classmethod
     def _panes(cls, typer: PaneTyper) -> list[dict[str, str]]:
         """Every pane of the default tmux server and of each server a session was recorded under."""
         set_sockets: set[str | None] = {None}
@@ -838,9 +860,9 @@ class DebugSessions:
                     list_panes.append({**pane, "socket": socket_path or ""})
         return list_panes
 
-    @staticmethod
-    def _is_within(path: str, folder: Path) -> bool:
-        resolved = Path(os.path.realpath(path))
+    @classmethod
+    def _is_within(cls, path: str, folder: Path) -> bool:
+        resolved = Path(os.path.realpath(path)) if os.path.exists(path) else Path(path.replace(cls.DEBUG_ROOT, str(cls.root()), 1))
         return resolved == folder or folder in resolved.parents
 
     @classmethod

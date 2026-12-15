@@ -1112,6 +1112,15 @@ class DebugSessionsTest(AgentInPaneTest):
         self.assertIsNone(rook_client.AgentStateMemo.current("s-old"))
         self.assertFalse(rook_client.AgentMemory.folder("s-old").exists())
 
+    def test_a_debug_sessions_leftovers_are_taken_away_once_its_folder_is_gone(self) -> None:
+        folder = self.debug_session("demo-1214-124728", "s-gone")
+        shutil.rmtree(folder)
+        self.typer.list_panes_shown = [{"pane": "%7", "path": str(folder), "command": "zsh", "pid": "1"}]
+        [swept] = rook_link.DebugSessions.sweep(self.typer, self.deleted.append)
+        self.assertIn("demo-1214-124728", swept)
+        self.assertEqual((self.typer.list_killed, self.deleted), (["%7"], ["s-gone"]))
+        self.assertIsNone(rook_client.AgentPane.of("s-gone"))
+
     def test_a_debug_session_whose_agent_still_runs_and_other_folders_are_kept(self) -> None:
         folder = self.debug_session("demo-1215-165650", "s-live")
         other = self.root / "notes"
