@@ -727,12 +727,14 @@ class DebugSessions:
     under `/tmp/rook-debug`, the shell its window stays at, its transcripts in each code agent's own files,
     rook's records of it and its agent on roost. A debug session is temporary, so nothing of it is kept.
     One is over once nothing but a shell runs in its folder, or once the user ended it; a folder younger
-    than ten minutes is left alone, as its cookbook may still be installing."""
+    than ten minutes is left alone, as its cookbook may still be installing. One still running is taken
+    away too once its folder is gone, or once its session has not reported itself for an hour."""
 
     DEBUG_ROOT = "/tmp/rook-debug"
     """The folders RollRook makes for a debug session: `<cookbook>-<MMDD>-<HHmmss>`."""
     DEBUG_NAME = re.compile(r"^[A-Za-z0-9._-]+-\d{4}-\d{6}$")
     DEBUG_SETTLE_SECONDS = 600
+    DEBUG_UNREPORTED_SECONDS = 3600
     DEBUG_CLAUDE_FOLDERS = ".claude*"
     DEBUG_CODEX_FOLDERS = ".codex*"
     DEBUG_AGY_BRAIN = ".gemini/antigravity-cli/brain"
@@ -770,7 +772,7 @@ class DebugSessions:
             if not is_forced and folder.exists() and time.time() - folder.stat().st_mtime < cls.DEBUG_SETTLE_SECONDS:
                 continue
             list_inside = [pane for pane in list_panes if cls._is_within(pane["path"], folder)]
-            if any(typer.is_busy(pane) for pane in list_inside):
+            if any(typer.is_busy(pane) for pane in list_inside) and not cls._is_abandoned(folder):
                 continue
             list_swept.append(cls.take_away(folder, list_inside, typer, delete_agent))
         return list_swept
@@ -810,6 +812,17 @@ class DebugSessions:
         cls._remove_transcripts(folder, list_sessions)
         shutil.rmtree(folder, ignore_errors=True)
         return f"{folder.name}: {len(list_sessions)} session(s), {len(list_panes)} window(s)"
+
+    @classmethod
+    def _is_abandoned(cls, folder: Path) -> bool:
+        """Whether a debug session that still runs is one no one can use: its folder was removed, or its
+        session never reported itself in the hour since its folder was made, which outlasts a cookbook's
+        install and a question asked as it starts."""
+        if not folder.exists():
+            return True
+        if cls._sessions_in(folder):
+            return False
+        return time.time() - folder.stat().st_mtime > cls.DEBUG_UNREPORTED_SECONDS
 
     @classmethod
     def _folders(cls, root: Path, list_panes: list[dict[str, str]]) -> list[Path]:

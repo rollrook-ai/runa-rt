@@ -1121,7 +1121,7 @@ class DebugSessionsTest(AgentInPaneTest):
         self.assertEqual((self.typer.list_killed, self.deleted), (["%7"], ["s-gone"]))
         self.assertIsNone(rook_client.AgentPane.of("s-gone"))
 
-    def test_a_debug_session_whose_folder_is_gone_but_whose_agent_still_runs_is_kept(self) -> None:
+    def test_a_running_debug_session_whose_folder_is_gone_is_matched_and_taken_away(self) -> None:
         link = Path(tempfile.mkdtemp()) / "debug"
         link.symlink_to(self.root)
         self.addCleanup(shutil.rmtree, link.parent, True)
@@ -1131,13 +1131,21 @@ class DebugSessionsTest(AgentInPaneTest):
             shutil.rmtree(folder)
             self.typer.list_panes_shown = [{"pane": "%7", "path": str(folder), "command": "zsh", "pid": "1"}]
             self.typer.set_busy_panes = {"%7"}
-            self.assertEqual(rook_link.DebugSessions.sweep(self.typer, self.deleted.append, is_forced=True), [])
-            self.assertTrue(project.exists())
-            self.assertIsNotNone(rook_client.AgentPane.of("s-alive"))
-            self.typer.set_busy_panes = set()
             [swept] = rook_link.DebugSessions.sweep(self.typer, self.deleted.append)
             self.assertIn("1 session(s), 1 window(s)", swept)
+            self.assertEqual((self.typer.list_killed, self.deleted), (["%7"], ["s-alive"]))
             self.assertFalse(project.exists())
+
+    def test_a_debug_session_that_never_reported_itself_in_an_hour_is_taken_away_though_it_runs(self) -> None:
+        folder = self.root / "demo-1215-141929"
+        folder.mkdir()
+        self.typer.list_panes_shown = [{"pane": "%7", "path": str(folder), "command": "zsh", "pid": "1"}]
+        self.typer.set_busy_panes = {"%7"}
+        self.assertEqual(rook_link.DebugSessions.sweep(self.typer, self.deleted.append), [])
+        os.utime(folder, (time.time() - 7200, time.time() - 7200))
+        [swept] = rook_link.DebugSessions.sweep(self.typer, self.deleted.append)
+        self.assertIn("0 session(s), 1 window(s)", swept)
+        self.assertFalse(folder.exists())
 
     def test_a_debug_session_whose_agent_still_runs_and_other_folders_are_kept(self) -> None:
         folder = self.debug_session("demo-1215-165650", "s-live")
