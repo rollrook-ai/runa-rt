@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -579,7 +580,11 @@ class SessionResume:
         if list_words is None:
             raise RookLinkError(f"rook does not start {agent_pane.harness} sessions again")
         list_parts = [f"{name}={shlex.quote(folder)}" for name, folder in sorted(agent_pane.map_account_env.items())]
-        list_hooks = rook_client.RookHooks.arguments(agent_pane.harness, agent_pane.map_account_env)
+        list_hooks = rook_client.RookHooks.arguments(
+            agent_pane.harness,
+            agent_pane.map_account_env,
+            session_id=agent_pane.session_id if agent_pane.harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE else "",
+        )
         list_parts += [list_words[0], *map(shlex.quote, list_hooks), *list_words[1:], shlex.quote(agent_pane.session_id)]
         if prompt:
             list_parts += [DeliveryDesk.first_prompt_flag(agent_pane.harness), shlex.quote(prompt)]
@@ -1899,7 +1904,11 @@ class DeliveryDesk:
             return
         folder_assignment = " ".join(f"{name}={shlex.quote(folder)}" for name, folder in map_folder.items())
         model = str(map_options.get("model") or "")
-        list_words = [harness, *map(shlex.quote, rook_client.RookHooks.arguments(harness, map_folder))]
+        session_id = str(uuid.uuid4()) if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE else ""
+        list_hooks = rook_client.RookHooks.arguments(harness, map_folder, session_id=session_id)
+        list_words = [harness, *map(shlex.quote, list_hooks)]
+        if session_id and list_hooks:
+            list_words += [rook_client.RookHooks.CLAUDE_SESSION_ID_FLAG, session_id]
         if model:
             list_words += [self.DESK_MODEL_FLAGS[harness], shlex.quote(model)]
         if prompt:

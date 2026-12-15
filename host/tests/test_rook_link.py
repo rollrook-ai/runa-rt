@@ -466,13 +466,18 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.desk.accept(self.delivery("d-22", "", kind="spawn", options={"cwd": directory, "harness": "codex", "account": "~/.codex-team"}))
         self.desk.process(accepts_prompts=True)
         [(_, claude_command), (_, codex_command)] = self.typer.list_opened
-        settings = self.home / "config" / "rook" / "claude-settings.json"
-        self.assertEqual(
-            shlex.split(claude_command),
-            [f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'}", "claude", "--settings", str(settings), "--", "hi"],
-        )
+        list_claude = shlex.split(claude_command)
+        self.assertEqual(list_claude[:3], [f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'}", "claude", "--settings"])
+        self.assertEqual([list_claude[4], *list_claude[6:]], ["--session-id", "--", "hi"])
+        session_id = list_claude[5]
+        map_settings = json.loads(Path(list_claude[3]).read_text())
+        self.assertEqual(map_settings["autoMemoryDirectory"], str(rook_client.AgentMemory.folder(session_id)))
+        self.assertTrue(rook_client.AgentMemory.folder(session_id).is_dir())
+        self.assertTrue(rook_client.RookHooks.is_hooked("claude", list_claude[1:]))
         list_words = shlex.split(codex_command)
         self.assertEqual(list_words[:2], [f"CODEX_HOME={self.home / '.codex-team'}", "codex"])
+        self.assertEqual(list_words[-2:], ["-c", "features.memories=false"])
+        list_words = list_words[:-2]
         list_overrides = list_words[3::2]
         self.assertEqual(set(list_words[2::2]), {"-c"})
         map_codex = json.loads((self.home / "config" / "rook" / "codex-hooks.json").read_text())["hooks"]
@@ -795,11 +800,12 @@ class SessionResumeTest(AgentInPaneTest):
         self.install_hooks()
         self.record_session(SESSION, None, directory)
         command = rook_link.SessionResume.command(rook_client.AgentPane.of(SESSION), "")
-        settings = self.home / "config" / "rook" / "claude-settings.json"
-        self.assertEqual(
-            shlex.split(command),
-            [f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'}", "claude", "--settings", str(settings), "--resume", SESSION],
-        )
+        list_words = shlex.split(command)
+        self.assertEqual(list_words[:3], [f"CLAUDE_CONFIG_DIR={self.home / '.claude-work'}", "claude", "--settings"])
+        self.assertEqual(list_words[4:], ["--resume", SESSION])
+        map_settings = json.loads(Path(list_words[3]).read_text())
+        self.assertEqual(map_settings["autoMemoryDirectory"], str(rook_client.AgentMemory.folder(SESSION)))
+        self.assertIn("hooks", map_settings)
         rook_client.AgentPane(
             session_id="codex-one",
             harness="codex",

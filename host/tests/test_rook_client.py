@@ -167,6 +167,66 @@ class HookEventMapperTest(RookHomeTest):
         self.assertEqual(rook_client.HookEventMapper("claude", {"hook_event_name": "Stop"}).events(), [])
 
 
+class AgentMemoryTest(RookHomeTest):
+    def record_session(self, session_id: str, harness: str) -> None:
+        with mock.patch.dict(os.environ, {"TMUX": "/tmp/t.sock,1,0", "TMUX_PANE": "%1"}), \
+                mock.patch.object(rook_client.AgentPane, "_name_of", return_value=""):
+            rook_client.AgentPane.record(session_id, harness, str(self.home))
+        os.environ.pop("TMUX", None)
+
+    def hook_output(self, harness: str, hook: str) -> str:
+        stdout = io.StringIO()
+        payload = {"session_id": SESSION, "hook_event_name": hook, "cwd": str(self.home)}
+        with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(rook_client.RookClient, "start_sender"):
+            rook_client.RookClient.hook(harness)
+        return stdout.getvalue()
+
+    def test_a_note_in_the_agents_own_memory_is_reported_as_its_own(self) -> None:
+        note = rook_client.AgentMemory.folder(SESSION) / "patrol.md"
+        note.parent.mkdir(parents=True)
+        note.write_text("---\nname: patrol\n---\nevery ten minutes\n")
+        list_events = self.events("PostToolUse", tool_name="Write", tool_input={"file_path": str(note)})
+        self.assertEqual(list_events[1]["verb"], "wrote")
+        self.assertEqual(list_events[1]["detail"]["scope"], "agent")
+        self.assertEqual(list_events[1]["detail"]["project"], "")
+        shared = self.home / ".claude" / "projects" / "-srv-api" / "memory" / "x.md"
+        shared.parent.mkdir(parents=True)
+        shared.write_text("x")
+        list_shared = self.events("PostToolUse", tool_name="Write", tool_input={"file_path": str(shared)})
+        self.assertNotIn("scope", list_shared[1]["detail"])
+
+    def test_a_codex_session_of_rooks_is_told_of_its_own_memory_as_it_starts(self) -> None:
+        self.assertEqual(self.hook_output("codex", "SessionStart"), "")
+        self.record_session(SESSION, "codex")
+        (rook_client.AgentMemory.folder(SESSION)).mkdir(parents=True)
+        (rook_client.AgentMemory.folder(SESSION) / "MEMORY.md").write_text("- [Patrol](patrol.md)\n")
+        context = json.loads(self.hook_output("codex", "SessionStart"))["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(str(rook_client.AgentMemory.folder(SESSION)), context)
+        self.assertIn("- [Patrol](patrol.md)", context)
+        self.assertNotIn("memory", self.hook_output("claude", "SessionStart").lower())
+
+    def test_adopting_gives_each_session_the_notes_it_wrote_and_leaves_the_rest(self) -> None:
+        self.record_session(SESSION, "claude")
+        shared = self.home / ".claude" / "projects" / "-srv-api" / "memory"
+        shared.mkdir(parents=True)
+        (shared / "MEMORY.md").write_text("- [Mine](mine.md) — mine\n- [Theirs](theirs.md) — theirs\n")
+        (shared / "mine.md").write_text(f"---\nname: mine\nmetadata:\n  originSessionId: {SESSION}\n---\nkeep\n")
+        (shared / "theirs.md").write_text("---\nname: theirs\nmetadata:\n  originSessionId: someone-else\n---\n")
+        (shared / "unsigned.md").write_text("---\nname: unsigned\n---\n")
+        with mock.patch.object(rook_client.RookClient, "start_sender"):
+            list_lines = rook_client.AgentMemory.adopt()
+        folder = rook_client.AgentMemory.folder(SESSION)
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), ["MEMORY.md", "mine.md"])
+        self.assertEqual((folder / "MEMORY.md").read_text(), "- [Mine](mine.md) — mine\n")
+        self.assertEqual(list_lines, [f"{SESSION}: 1 notes", "left in the shared memory: 2 notes no session of rook's wrote"])
+        self.assertTrue((shared / "mine.md").exists())
+        list_queued = [json.loads(line) for line in rook_client.RookPaths.queue_file().read_text().splitlines()]
+        self.assertEqual({event["detail"]["path"] for event in list_queued}, {str(folder / "mine.md"), str(folder / "MEMORY.md")})
+        self.assertEqual(rook_client.AgentMemory.adopt()[:1], ["left in the shared memory: 2 notes no session of rook's wrote"])
+
+
 class CodexResourceTest(RookHomeTest):
     """What a Codex session does to skills and memory, from its hooks as Codex 0.163 sends them: shell commands
     and patches as `Bash` and `apply_patch`, each with its `command`."""

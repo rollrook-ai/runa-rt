@@ -317,9 +317,22 @@ class RookHooksTest(RookHomeTest):
         with mock.patch.object(shutil, "which", return_value="/opt/bin/claude"), mock.patch.object(os, "execv") as execv:
             os.environ.pop("ROOK_SESSION", None)
             rook_client.main(["launch", "claude", "--resume", "abc"])
-        settings = self.home / "config" / "rook" / "claude-settings.json"
-        execv.assert_called_once_with("/opt/bin/claude", ["/opt/bin/claude", "--settings", str(settings), "--resume", "abc"])
+        [_, list_argv] = execv.call_args.args
+        self.assertEqual([list_argv[0], list_argv[1], *list_argv[3:]], ["/opt/bin/claude", "--settings", "--resume", "abc"])
+        map_settings = json.loads(Path(list_argv[2]).read_text())
+        self.assertEqual(map_settings["autoMemoryDirectory"], str(rook_client.AgentMemory.folder("abc")))
         self.assertEqual(os.environ.get("ROOK_SESSION"), "1")
+        with mock.patch.object(shutil, "which", return_value="/opt/bin/claude"), mock.patch.object(os, "execv") as execv:
+            rook_client.main(["launch", "claude", "fix it"])
+        [_, list_argv] = execv.call_args.args
+        self.assertEqual(list_argv[3], "--session-id")
+        self.assertEqual(json.loads(Path(list_argv[2]).read_text())["autoMemoryDirectory"], str(rook_client.AgentMemory.folder(list_argv[4])))
+        with mock.patch.object(shutil, "which", return_value="/opt/bin/claude"), \
+                mock.patch.object(os, "execv") as execv, mock.patch.dict(os.environ, {}):
+            rook_client.main(["launch", "claude", "--continue"])
+            self.assertEqual(os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"), "1")
+        [_, list_argv] = execv.call_args.args
+        self.assertTrue(list_argv[2].endswith("/rook/claude-settings.json"))
 
 
 class SetupHooksTest(unittest.TestCase):

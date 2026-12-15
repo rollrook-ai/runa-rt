@@ -25,6 +25,7 @@ import types
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -316,6 +317,10 @@ class RookHooks:
     HOOKS_TOOL = ".local/bin/rook-hooks"
     HOOKS_TOOL_TIMEOUT_SECONDS = 30
     HOOKS_CLAUDE_FLAG = "--settings"
+    """Claude Code's options naming the session it starts or resumes, and those that go on with one unnamed."""
+    CLAUDE_SESSION_ID_FLAG = "--session-id"
+    CLAUDE_SET_SESSION_FLAGS = frozenset({CLAUDE_SESSION_ID_FLAG, "--resume", "-r"})
+    CLAUDE_SET_CONTINUE_FLAGS = frozenset({"--continue", "-c", "--resume", "-r"})
     HOOKS_CODEX_FLAG = "-c"
     """Where Codex says hooks given as `-c` come from, the start of each one's key under `hooks.state`."""
     HOOKS_CODEX_FLAGS_SOURCE = "/<session-flags>/config.toml"
@@ -344,14 +349,22 @@ class RookHooks:
         return RookPaths.config_dir() / cls.HOOKS_CODEX_FILE
 
     @classmethod
-    def arguments(cls, harness: str, map_account_env: dict[str, str] | None = None) -> list[str]:
+    def arguments(
+        cls,
+        harness: str,
+        map_account_env: dict[str, str] | None = None,
+        session_id: str = "",
+    ) -> list[str]:
         """The options that give a harness rook starts rook's hooks, writing the files first when they are
-        missing.
+        missing, and keep its memory its own (`AgentMemory`): a Claude Code session's settings name its own
+        memory folder, and Codex's own memories stay off.
 
         Args:
             harness: `claude`, `codex` or `agy`
             map_account_env: the account folder it starts with, as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`;
                 none for the one this process names, else the harness's own
+            session_id: the Claude Code session it starts or resumes, whose own settings it is given; empty
+                when not known, as for Codex and Antigravity, which learn of their memory as they start
 
         Returns:
             the options, to come right after the harness's name, before any subcommand of its own; empty
@@ -361,12 +374,32 @@ class RookHooks:
         cls.ensure()
         if harness == "claude":
             path = cls.claude_file()
-            return [cls.HOOKS_CLAUDE_FLAG, str(path)] if path.is_file() else []
+            if not path.is_file():
+                return []
+            if session_id:
+                path = AgentMemory.claude_settings(session_id, path)
+            return [cls.HOOKS_CLAUDE_FLAG, str(path)]
         if harness == "codex":
             folder = (map_account_env or {}).get("CODEX_HOME") or os.environ.get("CODEX_HOME")
             codex_home = Path(os.path.expanduser(folder)) if folder else Path.home() / cls.HOOKS_CODEX_HOME
-            return cls.codex_arguments(codex_home)
+            list_hooks = cls.codex_arguments(codex_home)
+            return [*list_hooks, cls.HOOKS_CODEX_FLAG, AgentMemory.MEMORY_CODEX_OFF] if list_hooks else []
         return []
+
+    @classmethod
+    def claude_session_of(cls, list_args: list[str]) -> str:
+        """The Claude Code session a command line starts or resumes by its id; empty when it names none.
+
+        Args:
+            list_args: Claude Code's arguments
+
+        Returns:
+            the session id
+        """
+        for index, argument in enumerate(list_args[:-1]):
+            if argument in cls.CLAUDE_SET_SESSION_FLAGS and not list_args[index + 1].startswith("-"):
+                return list_args[index + 1]
+        return ""
 
     @classmethod
     def is_hooked(cls, harness: str, list_arguments: list[str]) -> bool:
@@ -577,8 +610,16 @@ class RookHooks:
             sys.stderr.write(f"rook: {harness} is not installed\n")
             return 1
         os.environ[RookConfig.CONFIG_SESSION_ENV] = "1"
+        session_id = ""
+        if harness == "claude":
+            session_id = cls.claude_session_of(list_args)
+            if not session_id and not cls.CLAUDE_SET_CONTINUE_FLAGS & set(list_args):
+                session_id = str(uuid.uuid4())
+                list_args = [cls.CLAUDE_SESSION_ID_FLAG, session_id, *list_args]
+            if not session_id:
+                os.environ[AgentMemory.MEMORY_CLAUDE_OFF_ENV] = "1"
         try:
-            os.execv(executable, [executable, *cls.arguments(harness), *list_args])
+            os.execv(executable, [executable, *cls.arguments(harness, session_id=session_id), *list_args])
         except OSError as err:
             sys.stderr.write(f"rook: could not start {harness}: {err}\n")
         return 1
@@ -1972,14 +2013,16 @@ class HookEventMapper:
 
     def _written_event(self, actor: dict[str, object], path: str, is_deleted: bool) -> dict[str, object] | None:
         """The event for a file the agent wrote: a memory it wrote, or a skill it updated; None for any other."""
+        if AgentMemory.is_own_note(path):
+            return None if is_deleted else self.memory_wrote(actor, path, "", "", AgentMemory.MEMORY_SCOPE_AGENT)
         memory = self.MAPPER_MEMORY_PATTERN.search(path)
         if memory:
-            return self._memory_event(actor, path, memory.group("project"), "")
+            return self.memory_wrote(actor, path, memory.group("project"), "")
         if Path(path).name in self.MAPPER_MEMORY_FILES.get(self._harness, frozenset()):
             if is_deleted:
                 return None
             folder = Path(path).parent
-            return self._memory_event(actor, path, self._instructions_project(folder), f"{folder.name}/{Path(path).name}")
+            return self.memory_wrote(actor, path, self._instructions_project(folder), f"{folder.name}/{Path(path).name}")
         skill = self._skill_of(path)
         if skill:
             return {
@@ -2097,28 +2140,42 @@ class HookEventMapper:
             self.MAPPER_CODEX_SHARED_SKILLS,
         ]
 
-    def _memory_event(
-        self,
+    @classmethod
+    def memory_wrote(
+        cls,
         actor: dict[str, object],
         path: str,
         project: str,
         name: str,
+        scope: str = "",
     ) -> dict[str, object]:
-        """A `wrote` of a memory: the file's text, and its name as given, else its front matter's, else its stem."""
+        """A `wrote` of a memory: the file's text, and its name as given, else its front matter's, else its
+        stem; scoped to the agent when it is a note of the agent's own memory.
+
+        Args:
+            actor: the agent that wrote it
+            path: the memory's file
+            project: the project whose sessions share it, as Claude Code names a project; empty for none
+            name: its name, empty to take it from the file
+            scope: `agent` for a note of the agent's own memory, else empty
+
+        Returns:
+            the event
+        """
         try:
-            raw = Path(path).read_bytes()[: self.MAPPER_MEMORY_TEXT_MAX_BYTES]
+            raw = Path(path).read_bytes()[: cls.MAPPER_MEMORY_TEXT_MAX_BYTES]
         except OSError:
             raw = b""
         text = raw.decode("utf-8", errors="replace")
         if not name:
-            heading = self.MAPPER_FRONTMATTER_NAME_PATTERN.search(text)
+            heading = cls.MAPPER_FRONTMATTER_NAME_PATTERN.search(text)
             name = heading.group("name") if heading else Path(path).stem
         return {
             "actor": actor,
             "verb": "wrote",
-            "at": self.now(),
+            "at": cls.now(),
             "object": {"kind": "memory", "id": "m-" + hashlib.sha256(path.encode("utf-8")).hexdigest()[:16], "name": name},
-            "detail": {"text": text, "path": path, "project": project},
+            "detail": {"text": text, "path": path, "project": project, **({"scope": scope} if scope else {})},
         }
 
     def _subagent_events(self) -> list[dict[str, object]]:
@@ -2277,6 +2334,162 @@ class AgentStateMemo:
     @staticmethod
     def _path(session_id: str) -> Path:
         return RookPaths.agent_states_dir() / RookPaths.key_of(session_id)
+
+
+class AgentMemory:
+    """The memory each agent rook starts keeps for itself alone: a folder of its own under rook's state, named
+    for its session, which no other session reads. Claude Code keeps its own memory there in place of the one
+    it shares between every session of a project (`autoMemoryDirectory`, in a settings file of the session's
+    own); Codex's own memories stay off, and Codex and Antigravity are told of the folder as each session
+    starts. A resumed session, or one gone on as another account, is the same session and keeps its memory."""
+
+    MEMORY_DIR = "memory"
+    MEMORY_INDEX = "MEMORY.md"
+    MEMORY_NOTE_SUFFIX = ".md"
+    """What roost scopes a memory kept in such a folder by, as an agent's own."""
+    MEMORY_SCOPE_AGENT = "agent"
+    """Where each session's own Claude Code settings are kept: rook's hooks and its memory folder."""
+    MEMORY_SETTINGS_DIR = "agent-settings"
+    MEMORY_CLAUDE_SETTING = "autoMemoryDirectory"
+    """The setting that keeps Codex's own memories, which one account shares, off in the sessions rook starts."""
+    MEMORY_CODEX_OFF = "features.memories=false"
+    """What keeps Claude Code's own memory off in a session whose id rook cannot know as it starts it."""
+    MEMORY_CLAUDE_OFF_ENV = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
+    MEMORY_INDEX_MAX_BYTES = 16 * 1024
+
+    @classmethod
+    def root(cls) -> Path:
+        """The folder holding every session's memory."""
+        return RookPaths.state_dir() / cls.MEMORY_DIR
+
+    @classmethod
+    def folder(cls, session_id: str) -> Path:
+        """The folder a session keeps its memory in."""
+        return cls.root() / RookPaths.key_of(session_id)
+
+    @classmethod
+    def is_own_note(cls, path: str) -> bool:
+        """Whether a file is a note in some session's own memory: a Markdown file directly in its folder."""
+        file = Path(path)
+        return file.suffix == cls.MEMORY_NOTE_SUFFIX and file.parent.parent == cls.root()
+
+    @classmethod
+    def claude_settings(cls, session_id: str, hooks_file: Path) -> Path:
+        """Write the settings file a Claude Code session of rook's starts with: rook's hooks, and its own
+        memory folder in place of the one its project's sessions share.
+
+        Args:
+            session_id: the session
+            hooks_file: the settings file of rook's hooks
+
+        Returns:
+            the file
+        """
+        try:
+            map_settings = json.loads(hooks_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            map_settings = {}
+        if not isinstance(map_settings, dict):
+            map_settings = {}
+        folder = cls.folder(session_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        map_settings[cls.MEMORY_CLAUDE_SETTING] = str(folder)
+        path = RookPaths.config_dir() / cls.MEMORY_SETTINGS_DIR / f"{RookPaths.key_of(session_id)}-{hooks_file.name}"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(map_settings, indent=2), encoding="utf-8")
+        return path
+
+    @classmethod
+    def context(cls, session_id: str) -> str:
+        """What a Codex or Antigravity session is told of its memory as it starts: its folder, that it is the
+        only memory it keeps, and what the folder's index holds now.
+
+        Args:
+            session_id: the session
+
+        Returns:
+            the context
+        """
+        folder = cls.folder(session_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            index = (folder / cls.MEMORY_INDEX).read_bytes()[: cls.MEMORY_INDEX_MAX_BYTES].decode("utf-8", errors="replace").strip()
+        except OSError:
+            index = ""
+        text = (
+            f"Your memory is the folder {folder}, and it is the only memory you keep: it belongs to this session "
+            "alone, and no other agent reads it. Keep in it what you must still know later in this session or "
+            "after it is resumed: what the user decided or asked of you, how they want things done, what was "
+            "agreed and where things stand. Write one note per Markdown file directly in that folder, with one "
+            f"line in {cls.MEMORY_INDEX} naming each; change a note rather than add a second on the same thing, "
+            "and remove one that turns out wrong. Read a note's file when its line in the index bears on your work."
+        )
+        return f"{text}\n\nIts index holds now:\n{index}" if index else f"{text}\n\nIt is empty so far."
+
+    """The field of a Claude Code memory note's front matter naming the session that wrote it."""
+    MEMORY_ORIGIN_PATTERN = re.compile(r"^\s*originSessionId:\s*(?P<session>\S+)\s*$", re.MULTILINE)
+    MEMORY_DESCRIPTION_PATTERN = re.compile(r"^description:\s*(?P<text>.+?)\s*$", re.MULTILINE)
+    MEMORY_CLAUDE_HOMES = (".claude", ".claude-*")
+
+    @classmethod
+    def adopt(cls) -> list[str]:
+        """Give each Claude Code session rook started the notes it wrote into the memory its project's
+        sessions shared before each kept its own: each note whose front matter names the session as the
+        one that wrote it is copied into the session's own folder, with its line of the shared index, and
+        reported to roost as the session's own. The shared memory stays as it was, for the sessions the user
+        starts by hand; a note already in a session's folder is left alone.
+
+        Returns:
+            a line for each session given notes, then one for the notes no session of rook's wrote
+        """
+        set_sessions = {
+            agent_pane.session_id
+            for agent_pane in AgentPane.list_recorded()
+            if agent_pane.harness == CodeAgentAccounts.ACCOUNTS_CLAUDE
+        }
+        list_homes = sorted({home for pattern in cls.MEMORY_CLAUDE_HOMES for home in Path.home().glob(pattern) if home.is_dir()})
+        map_adopted: dict[str, list[Path]] = {}
+        count_left = 0
+        list_events: list[dict[str, object]] = []
+        for shared in sorted(folder for home in list_homes for folder in home.glob("projects/*/memory") if folder.is_dir()):
+            try:
+                shared_index = (shared / cls.MEMORY_INDEX).read_text(encoding="utf-8")
+            except OSError:
+                shared_index = ""
+            for note in sorted(shared.glob("*" + cls.MEMORY_NOTE_SUFFIX)):
+                if note.name == cls.MEMORY_INDEX:
+                    continue
+                text = note.read_text(encoding="utf-8", errors="replace")
+                origin = cls.MEMORY_ORIGIN_PATTERN.search(text)
+                session_id = origin.group("session") if origin else ""
+                if session_id not in set_sessions:
+                    count_left += 1
+                    continue
+                folder = cls.folder(session_id)
+                folder.mkdir(parents=True, exist_ok=True)
+                target = folder / note.name
+                if target.exists():
+                    continue
+                target.write_text(text, encoding="utf-8")
+                index_line = next((line for line in shared_index.splitlines() if f"]({note.name})" in line), "")
+                if not index_line:
+                    description = cls.MEMORY_DESCRIPTION_PATTERN.search(text)
+                    index_line = f"- [{note.stem}]({note.name})" + (f" — {description.group('text')}" if description else "")
+                index = folder / cls.MEMORY_INDEX
+                with index.open("a", encoding="utf-8") as handle:
+                    handle.write(index_line.rstrip() + "\n")
+                map_adopted.setdefault(session_id, []).append(target)
+        for session_id, list_notes in map_adopted.items():
+            actor = {"kind": "agent", "id": session_id}
+            for path in [*list_notes, cls.folder(session_id) / cls.MEMORY_INDEX]:
+                list_events.append(HookEventMapper.memory_wrote(actor, str(path), "", "", cls.MEMORY_SCOPE_AGENT))
+        if list_events:
+            EventQueue.append(list_events)
+            if RookPaths.connect_file().exists() and not RookLinkProcess.is_running():
+                RookClient.start_sender()
+        list_lines = [f"{session_id}: {len(list_notes)} notes" for session_id, list_notes in map_adopted.items()]
+        list_lines.append(f"left in the shared memory: {count_left} notes no session of rook's wrote")
+        return list_lines
 
 
 @dataclass
@@ -5603,6 +5816,13 @@ class RookClient:
             briefing = cls._brief(harness, mapper, map_payload)
             if briefing:
                 list_contexts.insert(0, briefing)
+            if (
+                hook == cls.CLIENT_START_HOOK
+                and harness != CodeAgentAccounts.ACCOUNTS_CLAUDE
+                and mapper.session_id
+                and AgentPane.of(mapper.session_id) is not None
+            ):
+                list_contexts.insert(0, AgentMemory.context(mapper.session_id))
             if hook not in (cls.CLIENT_START_HOOK, cls.CLIENT_PROMPT_HOOK):
                 list_contexts = []
             cls._answer(harness, str(hook or ""), list_contexts, list_reasons, list_warnings)
@@ -5945,6 +6165,12 @@ def main(list_argv: list[str] | None = None) -> int:
         help="set rook up for the code agents installed or signed in here since it last did",
     )
     setup_parser.add_argument("--force", action="store_true", help="set up whether or not anything changed")
+    memory_parser = commands.add_parser("memory", help="each agent's own memory")
+    memory_commands = memory_parser.add_subparsers(dest="memory_command", required=True)
+    memory_commands.add_parser(
+        "adopt",
+        help="give each session rook started the notes it wrote into its project's shared memory",
+    )
     launch_parser = commands.add_parser("launch", help="start Claude Code, Codex or Antigravity here with rook's hooks")
     launch_parser.add_argument("harness", choices=RookHooks.HOOKS_HARNESSES)
     launch_parser.add_argument("harness_args", nargs=argparse.REMAINDER)
@@ -5970,6 +6196,10 @@ def main(list_argv: list[str] | None = None) -> int:
         return LoginCommands.run(args)
     if args.command == "launch":
         return RookHooks.launch(args.harness, args.harness_args)
+    if args.command == "memory":
+        for line in AgentMemory.adopt():
+            print(line)
+        return 0
     if args.command == "setup-agents":
         return HarnessSetup.run(args)
     if args.command == "doctor":
