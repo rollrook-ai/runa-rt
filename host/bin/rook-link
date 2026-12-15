@@ -555,6 +555,8 @@ class StartQuestion:
     QUESTION_SCREEN_LINES = 40
     """How many lines up from the choices the question is read, and how close to the bottom its footer is."""
     QUESTION_TEXT_LINES = 10
+    """How far up from the footer numbered choices, which may stand apart, are looked for."""
+    QUESTION_REACH_LINES = 30
     QUESTION_FOOTER_LINES = 4
     QUESTION_LABEL_MAX_CHARS = 200
     QUESTION_TEXT_MAX_CHARS = 1200
@@ -583,13 +585,20 @@ class StartQuestion:
         end = list_footers[0]
         while end > 0 and (not list_lines[end - 1].strip() or cls.QUESTION_SCROLL.match(list_lines[end - 1])):
             end -= 1
-        start = end
-        while start > 0 and list_lines[start - 1].strip() and not cls.QUESTION_RULE.match(list_lines[start - 1]):
-            start -= 1
-        list_block = list_lines[start:end]
-        list_starts = cls._option_starts(list_block)
+        top = end
+        while top > 0 and end - top < cls.QUESTION_REACH_LINES and not cls.QUESTION_RULE.match(list_lines[top - 1]):
+            top -= 1
+        list_starts = cls._numbered_starts(list_lines[top:end])
+        if list_starts:
+            start = top
+        else:
+            start = end
+            while start > 0 and list_lines[start - 1].strip() and not cls.QUESTION_RULE.match(list_lines[start - 1]):
+                start -= 1
+            list_starts = cls._cursor_starts(list_lines[start:end])
         if len(list_starts) < 2:
             return None
+        list_block = list_lines[start:end]
         list_options: list[str] = []
         cursor = -1
         for option_index, line_index in enumerate(list_starts):
@@ -600,30 +609,35 @@ class StartQuestion:
                 head = head[1:].strip()
             match = cls.QUESTION_NUMBERED.match(head)
             label = match.group("label") if match else head
-            list_tail = [line.strip() for line in list_block[line_index + 1:next_index]]
+            list_tail = [line.strip() for line in list_block[line_index + 1:next_index] if line.strip()]
             label = " ".join([label, *list_tail])[: cls.QUESTION_LABEL_MAX_CHARS]
             list_options.append(label)
         if cursor < 0:
             return None
-        list_text = [line.strip() for line in list_block[: list_starts[0]]]
-        index = start - 1
-        while index >= 0 and len(list_text) < cls.QUESTION_TEXT_LINES and not cls.QUESTION_RULE.match(list_lines[index]):
-            list_text.insert(0, list_lines[index].strip())
+        list_text = [line.strip() for line in list_lines[:start + list_starts[0]]]
+        index = len(list_text)
+        while index > 0 and not cls.QUESTION_RULE.match(list_text[index - 1]) and len(list_text) - index < cls.QUESTION_TEXT_LINES:
             index -= 1
-        text = re.sub(r"\n{3,}", "\n\n", "\n".join(list_text).strip())[: cls.QUESTION_TEXT_MAX_CHARS]
+        text = re.sub(r"\n{3,}", "\n\n", "\n".join(list_text[index:]).strip())[: cls.QUESTION_TEXT_MAX_CHARS]
         return cls(text=text, list_options=list_options, cursor=cursor)
 
     @classmethod
-    def _option_starts(cls, list_block: list[str]) -> list[int]:
-        """Where each choice starts in the block above the footer: its numbered lines when it numbers them,
-        else the cursor's line and the lines indented as far as its text."""
-        list_numbered = [
-            index
-            for index, line in enumerate(list_block)
-            if cls.QUESTION_NUMBERED.match(line.strip().lstrip(cls.QUESTION_CURSORS).strip())
-        ]
-        if len(list_numbered) >= 2:
-            return list_numbered
+    def _numbered_starts(cls, list_region: list[str]) -> list[int]:
+        """Where each choice starts when the choices are numbered 1, 2, … in order, blank lines between them
+        allowed; empty when they are not."""
+        list_starts: list[int] = []
+        for index, line in enumerate(list_region):
+            match = cls.QUESTION_NUMBERED.match(line.strip().lstrip(cls.QUESTION_CURSORS).strip())
+            if match and int(match.group("number")) == len(list_starts) + 1:
+                list_starts.append(index)
+            elif match and int(match.group("number")) == 1:
+                list_starts = [index]
+        return list_starts if len(list_starts) >= 2 else []
+
+    @classmethod
+    def _cursor_starts(cls, list_block: list[str]) -> list[int]:
+        """Where each choice starts in the lines right above the footer when they are not numbered: the
+        cursor's line and the lines indented as far as its text."""
         list_cursors = [index for index, line in enumerate(list_block) if line.strip()[:1] in cls.QUESTION_CURSORS]
         if len(list_cursors) != 1:
             return []

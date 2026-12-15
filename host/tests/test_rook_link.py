@@ -1017,6 +1017,12 @@ class ClaudePromptsTest(AgentInPaneTest):
         )
         self.assertEqual((question.list_options, question.cursor), (["Yes, proceed (y)", "No (esc)"], 1))
         self.assertEqual(question.keys_for(0), ["Up", "Enter"])
+        question = rook_link.StartQuestion.parse(
+            "  Welcome to Codex\n\n  Choose how you want to use Codex.\n\n> 1. Sign in with ChatGPT\n     Usage included\n\n"
+            "  2. Sign in with Device Code\n     From another device\n\n  3. Sign in another way\n\n  Press enter to continue\n\n\n\n"
+        )
+        self.assertEqual(question.list_options, ["Sign in with ChatGPT Usage included", "Sign in with Device Code From another device", "Sign in another way"])
+        self.assertEqual(question.text, "Welcome to Codex\n\nChoose how you want to use Codex.")
         self.assertIsNone(rook_link.StartQuestion.parse("● Working on the tests\n> \n"))
         self.assertIsNone(rook_link.StartQuestion.parse("  ❯ only one\n  enter to confirm\n"))
 
