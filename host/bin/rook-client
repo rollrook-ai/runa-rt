@@ -2654,7 +2654,8 @@ class AgentPane:
 
     @classmethod
     def latest_tmux_socket(cls) -> str | None:
-        """The tmux server the latest session started under, where a new one goes too, or None if none did."""
+        """The tmux server the latest session started under, where a new one goes too, or None if none did.
+        A server named by a relative path, which only the folder it was started from can reach, is passed over."""
         directory = RookPaths.agent_panes_dir()
         list_records = [path for path in directory.glob("*") if not path.name.startswith("pane-")] if directory.is_dir() else []
         for path in sorted(list_records, key=lambda path: path.stat().st_mtime, reverse=True):
@@ -2662,7 +2663,7 @@ class AgentPane:
                 socket_path = str(json.loads(path.read_text(encoding="utf-8")).get("tmux_socket") or "")
             except (OSError, ValueError):
                 continue
-            if socket_path:
+            if os.path.isabs(socket_path):
                 return socket_path
         return None
 

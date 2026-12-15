@@ -91,6 +91,14 @@ class AgentPaneTest(RookHomeTest):
         os.environ.pop("ROOK_AGENT_ID", None)
         self.assertIsNone(rook_client.AgentPane.session_here())
 
+    def test_a_new_session_goes_to_the_latest_server_named_by_a_full_path(self) -> None:
+        directory = rook_client.RookPaths.agent_panes_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "older").write_text(json.dumps({"tmux_socket": "/tmp/tmux-501/default"}))
+        os.utime(directory / "older", (1, 1))
+        (directory / "newer").write_text(json.dumps({"tmux_socket": "./t.sock"}))
+        self.assertEqual(rook_client.AgentPane.latest_tmux_socket(), "/tmp/tmux-501/default")
+
 
 class HookEventMapperTest(RookHomeTest):
     def test_a_session_start_names_the_agent_after_the_rook(self) -> None:
