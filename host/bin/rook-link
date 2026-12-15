@@ -2071,6 +2071,10 @@ class DeliveryDesk:
         except rook_client.RookClientError as err:
             self._finish(map_record, "failed", err.message)
             return
+        signed_out = self.signed_out_account(harness, account)
+        if signed_out:
+            self._finish(map_record, "failed", signed_out)
+            return
         folder_assignment = " ".join(f"{name}={shlex.quote(folder)}" for name, folder in map_folder.items())
         model = str(map_options.get("model") or "")
         session_id = str(uuid.uuid4()) if harness == rook_client.CodeAgentAccounts.ACCOUNTS_CLAUDE else ""
@@ -2134,6 +2138,29 @@ class DeliveryDesk:
         map_record["reason"] = f"installing cookbook {install_id} in pane {pane} before {harness} starts"
         map_record["is_reported"] = False
         self._save(map_record)
+
+    @staticmethod
+    def signed_out_account(harness: str, account: str) -> str:
+        """Why a session cannot start as an account whose sign-in on this machine expired, which it would fail
+        its first turn on: one that names who it signed in as while its code agent says it is signed out.
+        Empty otherwise, as for an account never signed in, which may run on a key of its own.
+
+        Args:
+            harness: the code agent
+            account: its account folder as rook names it, `~/.claude-<name>`, empty for the harness's own
+
+        Returns:
+            the reason, or empty
+        """
+        list_found = [
+            map_account
+            for map_account in rook_client.CodeAgentAccounts.discover(Path.home())
+            if map_account["harness"] == harness and map_account["account"] == account
+        ]
+        if not list_found or list_found[0]["logged_in"] or not list_found[0]["email"]:
+            return ""
+        name = account or "its own account"
+        return f"{harness} {name} is not signed in on this machine: sign it in, or start the agent as another account"
 
     def _watch_starts(self) -> None:
         """Keep each session rook started from being held up by a question as it starts, before its hooks

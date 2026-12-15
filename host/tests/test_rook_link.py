@@ -957,6 +957,19 @@ class ClaudePromptsTest(AgentInPaneTest):
         self.desk.process(accepts_prompts=True)
         self.assertEqual(self.typer.list_pressed, ["Escape"])
 
+    def test_a_new_session_as_an_account_whose_sign_in_expired_is_not_started(self) -> None:
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        folder = self.home / ".claude-work"
+        folder.mkdir()
+        (folder / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "me@example.com"}}))
+        (self.home / "stubs" / "claude").write_text("#!/bin/sh\necho '{\"loggedIn\": false}'\nexit 1\n")
+        self.desk.accept(self.delivery("d-1", "", kind="spawn", options={"cwd": directory, "harness": "claude", "account": "~/.claude-work"}))
+        self.desk.process(accepts_prompts=True)
+        self.assertEqual(self.typer.list_opened, [])
+        self.assertEqual(self.outcome("d-1")["status"], "failed")
+        self.assertIn("~/.claude-work is not signed in", self.outcome("d-1")["reason"])
+
     def test_a_question_a_new_session_asks_goes_to_rollrook_and_the_choice_made_there_is_picked(self) -> None:
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
