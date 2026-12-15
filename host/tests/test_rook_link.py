@@ -476,8 +476,11 @@ class DeliveryDeskTest(AgentInPaneTest):
         self.assertTrue(rook_client.RookHooks.is_hooked("claude", list_claude[1:]))
         list_words = shlex.split(codex_command)
         self.assertEqual(list_words[:2], [f"CODEX_HOME={self.home / '.codex-team'}", "codex"])
-        self.assertEqual(list_words[-2:], ["-c", "features.memories=false"])
-        list_words = list_words[:-2]
+        self.assertEqual(
+            list_words[-4:],
+            ["-c", "features.memories=false", "-c", f"sandbox_workspace_write.writable_roots={json.dumps([str(rook_client.AgentMemory.root())])}"],
+        )
+        list_words = list_words[:-4]
         list_overrides = list_words[3::2]
         self.assertEqual(set(list_words[2::2]), {"-c"})
         map_codex = json.loads((self.home / "config" / "rook" / "codex-hooks.json").read_text())["hooks"]

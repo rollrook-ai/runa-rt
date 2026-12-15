@@ -246,13 +246,28 @@ class RookHooksTest(RookHomeTest):
     def test_agy_has_rooks_hooks_while_rooks_plugin_is_installed_and_on(self) -> None:
         config = self.home / ".gemini" / "config"
         self.assertFalse(rook_client.RookHooks.is_hooked("agy", ["agy"]))
-        self.assertEqual(rook_client.RookHooks.arguments("agy"), [])
+        self.assertEqual(
+            rook_client.RookHooks.arguments("agy"),
+            ["--settings", json.dumps({"permissions": {"allow": [f"write_file({rook_client.AgentMemory.root()})"]}})],
+        )
         self.assertTrue((config / "plugins" / "rook" / "hooks.json").is_file())
         self.assertTrue(rook_client.RookHooks.is_hooked("agy", ["agy"]))
         (config / "config.json").write_text(json.dumps({"plugins": {"rook": {"enabled": False}, "other": {"enabled": True}}}))
         self.assertFalse(rook_client.RookHooks.is_hooked("agy", ["agy"]))
         (config / "config.json").write_text(json.dumps({"plugins": {"rook": {"enabled": True}}}))
         self.assertTrue(rook_client.RookHooks.is_hooked("agy", ["agy"]))
+
+    def test_codex_may_write_its_memory_besides_the_folders_its_account_already_lets_it(self) -> None:
+        config = self.home / ".codex-team" / "config.toml"
+        config.parent.mkdir()
+        root = str(rook_client.AgentMemory.root())
+        self.assertEqual(rook_client.AgentMemory.codex_writable(config), f"sandbox_workspace_write.writable_roots={json.dumps([root])}")
+        config.write_text('model = "gpt-5"\n\n[sandbox_workspace_write]\nnetwork_access = true\nwritable_roots = [\n  "/data",\n  \'/scratch\',\n]\n')
+        self.assertEqual(
+            rook_client.AgentMemory.codex_writable(config),
+            f"sandbox_workspace_write.writable_roots={json.dumps(['/data', '/scratch', root])}",
+        )
+        self.assertTrue(Path(root).is_dir())
 
     def test_codex_hashes_a_hook_as_codex_does(self) -> None:
         self.assertEqual(

@@ -367,9 +367,9 @@ class RookHooks:
                 when not known, as for Codex and Antigravity, which learn of their memory as they start
 
         Returns:
-            the options, to come right after the harness's name, before any subcommand of its own; empty
-            for Antigravity, whose hooks come from rook's plugin, for another harness, or when rook has no
-            hooks for it
+            the options, to come right after the harness's name, before any subcommand of its own; for
+            Antigravity, whose hooks come from rook's plugin, only the memory folder it may write; empty for
+            another harness, or when rook has no hooks for it
         """
         cls.ensure()
         if harness == "claude":
@@ -383,7 +383,17 @@ class RookHooks:
             folder = (map_account_env or {}).get("CODEX_HOME") or os.environ.get("CODEX_HOME")
             codex_home = Path(os.path.expanduser(folder)) if folder else Path.home() / cls.HOOKS_CODEX_HOME
             list_hooks = cls.codex_arguments(codex_home)
-            return [*list_hooks, cls.HOOKS_CODEX_FLAG, AgentMemory.MEMORY_CODEX_OFF] if list_hooks else []
+            if not list_hooks:
+                return []
+            return [
+                *list_hooks,
+                cls.HOOKS_CODEX_FLAG,
+                AgentMemory.MEMORY_CODEX_OFF,
+                cls.HOOKS_CODEX_FLAG,
+                AgentMemory.codex_writable(codex_home / cls.HOOKS_CODEX_CONFIG),
+            ]
+        if harness == "agy" and cls.is_agy_plugin_on():
+            return AgentMemory.agy_writable()
         return []
 
     @classmethod
@@ -2356,6 +2366,13 @@ class AgentMemory:
     """What keeps Claude Code's own memory off in a session whose id rook cannot know as it starts it."""
     MEMORY_CLAUDE_OFF_ENV = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
     MEMORY_INDEX_MAX_BYTES = 16 * 1024
+    """How Antigravity is let write one more folder: a permission rule in settings for its session alone.
+    `--add-dir` would make the folder its workspace and run its commands there."""
+    MEMORY_AGY_SETTINGS_FLAG = "--settings"
+    MEMORY_AGY_WRITE_RULE = "write_file({})"
+    """The setting of the folders Codex may write besides its workspace, and how its configuration lists them."""
+    MEMORY_CODEX_WRITABLE = "sandbox_workspace_write.writable_roots"
+    MEMORY_CODEX_ROOTS_PATTERN = re.compile(r"^\[sandbox_workspace_write\][^\[]*?^\s*writable_roots\s*=\s*\[(.*?)\]", re.MULTILINE | re.DOTALL)
 
     @classmethod
     def root(cls) -> Path:
@@ -2366,6 +2383,58 @@ class AgentMemory:
     def folder(cls, session_id: str) -> Path:
         """The folder a session keeps its memory in."""
         return cls.root() / RookPaths.key_of(session_id)
+
+    @classmethod
+    def writable_root(cls) -> Path:
+        """The folder a Codex or Antigravity session is let write its memory in without asking: the one
+        holding every session's memory, since neither knows its session as it starts; each is told which
+        folder in it is its own.
+
+        Returns:
+            the folder, made when missing
+        """
+        root = cls.root()
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    @classmethod
+    def agy_writable(cls) -> list[str]:
+        """The options that let an Antigravity session write its memory without asking: a rule allowing it
+        to write the memory folder, in settings for that session alone.
+
+        Returns:
+            the options
+        """
+        map_settings = {"permissions": {"allow": [cls.MEMORY_AGY_WRITE_RULE.format(cls.writable_root())]}}
+        return [cls.MEMORY_AGY_SETTINGS_FLAG, json.dumps(map_settings)]
+
+    @classmethod
+    def codex_writable(cls, config: Path) -> str:
+        """The `-c` override that lets a Codex session write its memory: the account's own writable folders,
+        as its configuration lists them, and the memory folder. Codex heeds it only where it may write its
+        workspace, and ignores it where it runs read-only.
+
+        Args:
+            config: the account's `config.toml`
+
+        Returns:
+            the override
+        """
+        try:
+            text = config.read_text(encoding="utf-8")
+        except OSError:
+            text = ""
+        list_roots: list[str] = []
+        match = cls.MEMORY_CODEX_ROOTS_PATTERN.search(text)
+        if match:
+            list_roots = [
+                json.loads(item) if item.startswith('"') else item[1:-1]
+                for item in re.findall(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', match.group(1))
+            ]
+        root = str(cls.writable_root())
+        if root not in list_roots:
+            list_roots.append(root)
+        return f"{cls.MEMORY_CODEX_WRITABLE}={json.dumps(list_roots)}"
 
     @classmethod
     def is_own_note(cls, path: str) -> bool:
