@@ -39,6 +39,10 @@ SESSION = "a07f54b5-e80e-467c-a551-073b8b330911"
 
 """A stand-in for Antigravity's `agy`, first on PATH in every test, so no test runs the real one: it logs how it
 was called, and installs and uninstalls a plugin as agy does, under the fake home."""
+FAKE_CLAUDE = """#!/bin/sh
+[ "$1 $2" = "auth status" ] && echo '{"loggedIn": true}'
+exit 0
+"""
 FAKE_AGY = r"""#!/bin/sh
 printf '%s\n' "$*" >> "$HOME/agy-calls"
 case "$1 $2" in
@@ -70,6 +74,8 @@ class RookHomeTest(unittest.TestCase):
             os.environ.pop(name, None)
         stubs = self.home / "stubs"
         stubs.mkdir()
+        (stubs / "claude").write_text(FAKE_CLAUDE)
+        (stubs / "claude").chmod(0o755)
         (stubs / "agy").write_text(FAKE_AGY)
         (stubs / "agy").chmod(0o755)
         os.environ["PATH"] = f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}"
@@ -1572,6 +1578,20 @@ class HealthyRoost:
 
 
 class MachineDoctorTest(RookHomeTest):
+    def test_a_claude_account_whose_sign_in_expired_is_signed_out_though_its_folder_names_an_email(self) -> None:
+        folder = self.home / ".claude-work"
+        folder.mkdir()
+        (folder / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "me@example.com"}}))
+        stub = self.home / "stubs" / "claude"
+        stub.write_text('#!/bin/sh\ncase "$CLAUDE_CONFIG_DIR" in *-work) echo \'{"loggedIn": false}\'; exit 1;; esac\necho \'{"loggedIn": true}\'\n')
+        stub.chmod(0o755)
+        map_work = rook_client.CodeAgentAccounts._claude_account(folder / ".claude.json", "~/.claude-work", True, folder)
+        self.assertEqual((map_work["email"], map_work["logged_in"]), ("me@example.com", False))
+        self.assertIs(rook_client.CodeAgentAccounts._is_claude_signed_in(self.home / ".claude-other"), True)
+        stub.write_text("#!/bin/sh\nexit 3\n")
+        self.assertIsNone(rook_client.CodeAgentAccounts._is_claude_signed_in(folder))
+        self.assertTrue(rook_client.CodeAgentAccounts._claude_account(folder / ".claude.json", "~/.claude-work", True, folder)["logged_in"])
+
     def test_a_machine_with_an_agent_signed_in_and_the_link_up_is_ready(self) -> None:
         with mock.patch.object(rook_client.CodeAgentAccounts, "_is_agy_signed_in", return_value=False):
             map_report = rook_client.MachineDoctor.report(self.home)

@@ -655,6 +655,8 @@ class CodeAgentAccounts:
     ACCOUNTS_AGY_SIGNIN = "sign in to Antigravity by running agy in a terminal on this machine"
     ACCOUNTS_AGY_SIGNOUT = "Antigravity signs out only from inside agy, with /logout"
     ACCOUNTS_CLAUDE_STATE = ".claude.json"
+    """How long Claude Code is given to say whether an account is signed in."""
+    ACCOUNTS_STATUS_TIMEOUT_SECONDS = 10
     ACCOUNTS_CLAUDE_FOLDERS = ".claude-*"
     ACCOUNTS_CODEX_HOME = ".codex"
     ACCOUNTS_CODEX_FOLDERS = ".codex-*"
@@ -687,11 +689,11 @@ class CodeAgentAccounts:
             spawn naming none starts (`primary`)
         """
         is_claude_installed = cls.is_installed(cls.ACCOUNTS_CLAUDE, home)
-        list_accounts = [cls._claude_account(home / cls.ACCOUNTS_CLAUDE_STATE, "", is_claude_installed)]
+        list_accounts = [cls._claude_account(home / cls.ACCOUNTS_CLAUDE_STATE, "", is_claude_installed, None)]
         for folder in sorted(home.glob(cls.ACCOUNTS_CLAUDE_FOLDERS)):
             state = folder / cls.ACCOUNTS_CLAUDE_STATE
             if folder.is_dir() and state.exists():
-                list_accounts.append(cls._claude_account(state, f"~/{folder.name}", is_claude_installed))
+                list_accounts.append(cls._claude_account(state, f"~/{folder.name}", is_claude_installed, folder))
         is_codex_installed = cls.is_installed(cls.ACCOUNTS_CODEX, home)
         codex_own = cls._codex_account(home / cls.ACCOUNTS_CODEX_HOME, "", is_codex_installed)
         if is_codex_installed or codex_own["logged_in"]:
@@ -859,7 +861,10 @@ class CodeAgentAccounts:
         }
 
     @classmethod
-    def _claude_account(cls, state: Path, account: str, is_installed: bool) -> dict[str, object]:
+    def _claude_account(cls, state: Path, account: str, is_installed: bool, folder: Path | None) -> dict[str, object]:
+        """A Claude Code account from its folder: signed in when Claude Code itself says so, as the email its
+        state names. A folder still naming an email may hold a sign-in that expired and cannot be renewed,
+        so the email alone is taken only when Claude Code cannot be asked."""
         email = ""
         try:
             map_state = json.loads(state.read_text(encoding="utf-8"))
@@ -873,8 +878,36 @@ class CodeAgentAccounts:
             "account": account,
             "email": email,
             "installed": is_installed,
-            "logged_in": bool(email),
+            "logged_in": bool(email) and cls._is_claude_signed_in(folder) is not False,
         }
+
+    @classmethod
+    def _is_claude_signed_in(cls, folder: Path | None) -> bool | None:
+        """Whether Claude Code says an account is signed in (`claude auth status`), or None when it cannot be
+        asked.
+
+        Args:
+            folder: the account's folder, or None for Claude Code's own
+        """
+        binary = shutil.which(cls.ACCOUNTS_CLAUDE) or str(Path.home() / ".local" / "bin" / cls.ACCOUNTS_CLAUDE)
+        map_environment = {name: value for name, value in os.environ.items() if name != "CLAUDE_CONFIG_DIR"}
+        if folder is not None:
+            map_environment["CLAUDE_CONFIG_DIR"] = str(folder)
+        try:
+            completed = subprocess.run(
+                [binary, "auth", "status"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                env=map_environment,
+                timeout=cls.ACCOUNTS_STATUS_TIMEOUT_SECONDS,
+                check=False,
+            )
+            map_status = json.loads(completed.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        is_logged_in = map_status.get("loggedIn") if isinstance(map_status, dict) else None
+        return is_logged_in if isinstance(is_logged_in, bool) else None
 
     @staticmethod
     def is_installed(harness: str, home: Path) -> bool:
